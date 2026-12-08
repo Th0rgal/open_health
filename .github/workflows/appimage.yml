@@ -39,6 +39,7 @@ jobs:
             libsoup-3.0-dev \
             librsvg2-dev \
             libayatana-appindicator3-dev \
+            desktop-file-utils \
             pkg-config \
             file
       - name: Build AppImage
