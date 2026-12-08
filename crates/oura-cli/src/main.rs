@@ -1,7 +1,6 @@
 //! `oura` — a command-line client that reads data directly from an Oura ring over
 //! BLE, with no Oura cloud account. See `--help` for subcommands.
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -18,9 +17,56 @@ mod blood;
 mod dashboard;
 mod dna;
 mod game;
+#[cfg(feature = "appimage")]
+mod gui;
 mod motion_server;
 mod pyrunner;
 mod viz;
+
+fn parse_tz_offset(value: &str) -> std::result::Result<f64, String> {
+    let hours: f64 = value.parse().map_err(|_| "UTC offset must be hours, e.g. 5.5".to_owned())?;
+    if hours.is_finite() && (-24.0..=24.0).contains(&hours) { Ok(hours) }
+    else { Err("UTC offset must be finite and within -24..24 hours".to_owned()) }
+}
+
+/// Query the machine's local timezone offset in hours from UTC.
+fn local_tz_offset_hours() -> f64 {
+    #[cfg(unix)]
+    unsafe {
+        let mut now: libc::time_t = 0;
+        libc::time(&mut now);
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&now, &mut tm).is_null() {
+            return 0.0;
+        }
+        tm.tm_gmtoff as f64 / 3600.0
+    }
+    #[cfg(not(unix))]
+    {
+        rusqlite::Connection::open_in_memory()
+            .ok()
+            .and_then(|conn| {
+                conn.query_row(
+                    "SELECT round((julianday('now', 'localtime') - julianday('now')) * 96.0) / 4.0",
+                    [],
+                    |row| row.get::<_, f64>(0),
+                )
+                .ok()
+            })
+            .filter(|h| h.is_finite() && (-24.0..=24.0).contains(h))
+            .unwrap_or(0.0)
+    }
+}
+
+/// Find an available TCP port starting from `start`.
+fn find_available_port(start: u16) -> u16 {
+    for port in start..start.saturating_add(50) {
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+    start
+}
 
 /// Read sleep/HR/activity signals straight from an Oura ring (Ring 3/4/5).
 #[derive(Parser, Debug)]
@@ -39,11 +85,11 @@ struct Cli {
     scan_timeout: u64,
 
     /// SQLite database path.
-    #[arg(long, global = true, default_value = "oura.db")]
+    #[arg(long, global = true, env = "OURA_DB_FILE", default_value = "oura.db")]
     db: PathBuf,
 
     /// 16-byte app-auth key as hex (file contents). Required for auth-gated ops.
-    #[arg(long, global = true)]
+    #[arg(long, global = true, env = "OURA_KEY_FILE")]
     key_file: Option<PathBuf>,
 
     #[command(subcommand)]
@@ -62,9 +108,14 @@ enum Command {
     Info,
     /// Drain history events into the database (incremental).
     Sync {
-        /// Also align the ring clock to host UTC before syncing.
-        #[arg(long)]
+        /// Deprecated no-op: the ring clock is now aligned by default.
+        #[arg(long, hide = true)]
         sync_time: bool,
+        /// Do not align the ring clock to host UTC before syncing. Without the
+        /// time-sync anchor the ring writes, nights recorded since its last reboot
+        /// cannot be placed on the calendar and the dashboard withholds them.
+        #[arg(long)]
+        no_sync_time: bool,
     },
     /// Read the ring's latest cached HR / SpO2 values.
     Latest,
@@ -131,8 +182,8 @@ enum Command {
     /// needs the Python venv with torch). Not a heuristic.
     Sessions {
         /// Timezone offset (hours from UTC) for displayed times.
-        #[arg(long, default_value_t = 0)]
-        tz_offset: i64,
+        #[arg(long, default_value_t = local_tz_offset_hours(), value_parser = parse_tz_offset, allow_hyphen_values = true)]
+        tz_offset: f64,
         /// is_workout probability at/above which a segment is marked a workout.
         #[arg(long, default_value_t = 0.5)]
         threshold: f64,
@@ -140,14 +191,35 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Export the ring's raw streams (every heart beat, 30 s movement, SpO2 ratio,
+    /// skin temperature) for a time window as CSV files on the corrected clock —
+    /// the same files the iOS app and the web dashboard export. Offline.
+    ResearchExport {
+        /// Window start, local time `YYYY-MM-DDTHH:MM` (or unix seconds).
+        #[arg(long)]
+        start: String,
+        /// Window end, local time `YYYY-MM-DDTHH:MM` (or unix seconds).
+        #[arg(long)]
+        end: String,
+        /// Comma-separated streams (default: all): rr_intervals, rr_quality,
+        /// sleep_movement_30s, motion_30s, spo2_raw, skin_temperature.
+        #[arg(long)]
+        streams: Option<String>,
+        /// UTC offset (hours) for parsing --start/--end and the local_time column.
+        #[arg(long, default_value_t = local_tz_offset_hours(), value_parser = parse_tz_offset, allow_hyphen_values = true)]
+        tz_offset: f64,
+        /// Output: a `.zip` file, or a directory to write the CSVs into.
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Compute a Sleep Score for the latest night, live from ring data: Oura's
     /// SleepNet hypnogram → durations/efficiency/latency, bedtime regularity, then
     /// the contributor curves + combiner weights calibrated from a trends export.
     /// Runs via tools/score_sleep.py (needs the Python venv with torch).
     SleepScore {
         /// Timezone offset (hours from UTC) for the bedtime clock.
-        #[arg(long, default_value_t = 0)]
-        tz_offset: i64,
+        #[arg(long, default_value_t = local_tz_offset_hours(), value_parser = parse_tz_offset, allow_hyphen_values = true)]
+        tz_offset: f64,
         /// Trends CSV for calibration (default: auto-find ~/Desktop/oura_*trends.csv).
         #[arg(long)]
         csv: Option<PathBuf>,
@@ -161,8 +233,8 @@ enum Command {
     /// contributors are provisional until ~14 days of history accrue.
     ReadinessScore {
         /// Timezone offset (hours from UTC) for the bedtime clock.
-        #[arg(long, default_value_t = 0)]
-        tz_offset: i64,
+        #[arg(long, default_value_t = local_tz_offset_hours(), value_parser = parse_tz_offset, allow_hyphen_values = true)]
+        tz_offset: f64,
         /// Emit machine-readable JSON instead of a table.
         #[arg(long)]
         json: bool,
@@ -196,9 +268,12 @@ enum Command {
         /// Local HTTP port.
         #[arg(long, default_value_t = 8090)]
         port: u16,
+        /// Open in native embedded desktop window (no browser required).
+        #[arg(long)]
+        gui: bool,
         /// Timezone offset (hours from UTC) for displayed times.
-        #[arg(long, default_value_t = 0)]
-        tz_offset: i64,
+        #[arg(long, default_value_t = local_tz_offset_hours(), value_parser = parse_tz_offset, allow_hyphen_values = true)]
+        tz_offset: f64,
         /// Sex for the cardiovascular-age model: M | F | O.
         #[arg(long, default_value = "M")]
         sex: String,
@@ -220,6 +295,34 @@ enum Command {
         /// Directory to scan for local blood report PDFs named `blood *.pdf`.
         /// Defaults to `~/Documents/official/health` when present; also settable
         /// via `$OURA_BLOOD_FILES`.
+        #[arg(long, value_name = "DIR")]
+        blood_files: Option<PathBuf>,
+    },
+    /// Launch the native Open Health desktop application.
+    #[cfg(feature = "appimage")]
+    App {
+        /// Local HTTP port.
+        #[arg(long, default_value_t = 8090)]
+        port: u16,
+        /// Timezone offset (hours from UTC) for displayed times.
+        #[arg(long, default_value_t = local_tz_offset_hours(), value_parser = parse_tz_offset, allow_hyphen_values = true)]
+        tz_offset: f64,
+        /// Sex for the cardiovascular-age model: M | F | O.
+        #[arg(long, default_value = "M")]
+        sex: String,
+        /// Age (years) for the CVA model.
+        #[arg(long, default_value_t = 30.0)]
+        age: f64,
+        /// Height (meters) for the CVA model.
+        #[arg(long, default_value_t = 1.78)]
+        height: f64,
+        /// Weight (kg) for the CVA model.
+        #[arg(long, default_value_t = 75.0)]
+        weight: f64,
+        /// Directory to read genome `*.vcf.gz` files from for the /dna explorer.
+        #[arg(long, value_name = "DIR")]
+        dna_files: Option<PathBuf>,
+        /// Directory to scan for local blood report PDFs named `blood *.pdf`.
         #[arg(long, value_name = "DIR")]
         blood_files: Option<PathBuf>,
     },
@@ -245,6 +348,38 @@ fn feature_state_name(state: u8) -> &'static str {
     }
 }
 
+fn discover_key(db: &Path) -> Result<Option<PathBuf>> {
+    let candidate = db.with_file_name("oura.key");
+    if candidate.is_file() {
+        return Ok(Some(candidate));
+    }
+    let dir = db
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Ok(None);
+    };
+    let mut keys: Vec<_> = entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("oura-") && n.ends_with(".key"))
+        })
+        .collect();
+    keys.sort();
+    match keys.len() {
+        0 => Ok(None),
+        1 => Ok(keys.pop()),
+        _ => Err(anyhow!(
+            "multiple adjacent ring keys; select one with --key-file or OURA_KEY_FILE"
+        )),
+    }
+}
+
 fn load_key(path: &Option<PathBuf>) -> Result<Option<[u8; 16]>> {
     let Some(path) = path else { return Ok(None) };
     // A missing file is not an error: `pair` writes it, others treat it as "no key".
@@ -262,9 +397,9 @@ fn load_key(path: &Option<PathBuf>) -> Result<Option<[u8; 16]>> {
 
 /// Generate a random 16-byte auth key from the OS CSPRNG.
 fn generate_key() -> Result<[u8; 16]> {
-    let mut file = std::fs::File::open("/dev/urandom").context("opening /dev/urandom")?;
     let mut key = [0u8; 16];
-    file.read_exact(&mut key).context("reading random bytes")?;
+    getrandom::fill(&mut key)
+        .map_err(|e| anyhow!("generating random auth key: {e}"))?;
     Ok(key)
 }
 
@@ -327,14 +462,36 @@ async fn main() -> Result<()> {
         .with_target(false)
         .init();
 
-    let cli = Cli::parse();
-    let key = load_key(&cli.key_file)?;
+    let mut cli = Cli::parse();
+    let uses_ring = matches!(
+        cli.command,
+        Command::Pair
+            | Command::Info
+            | Command::Sync { .. }
+            | Command::Latest
+            | Command::LiveHr { .. }
+            | Command::Accel { .. }
+            | Command::SleepAnalyze { .. }
+            | Command::Viz { .. }
+            | Command::Game { .. }
+            | Command::Rdata { .. }
+            | Command::FeatureMode { .. }
+    );
+    if cli.key_file.is_none() && (uses_ring || matches!(cli.command, Command::Dashboard { .. })) {
+        cli.key_file = discover_key(&cli.db)?;
+    }
+    // Saved-data commands never need an auth key, even when one is configured.
+    let key = if uses_ring {
+        load_key(&cli.key_file)?
+    } else {
+        None
+    };
 
     match &cli.command {
         Command::Scan => cmd_scan(&cli).await,
         Command::Pair => cmd_pair(&cli).await,
         Command::Info => cmd_info(&cli, &key).await,
-        Command::Sync { sync_time } => cmd_sync(&cli, &key, *sync_time).await,
+        Command::Sync { no_sync_time, .. } => cmd_sync(&cli, &key, !*no_sync_time).await,
         Command::Latest => cmd_latest(&cli, &key).await,
         Command::LiveHr { seconds, raw } => cmd_live_hr(&cli, &key, *seconds, *raw).await,
         Command::Accel { seconds } => cmd_accel(&cli, &key, *seconds).await,
@@ -351,6 +508,13 @@ async fn main() -> Result<()> {
         }
         Command::Rdata { action } => cmd_rdata(&cli, &key, action).await,
         Command::Events => cmd_events(&cli).await,
+        Command::ResearchExport {
+            start,
+            end,
+            streams,
+            tz_offset,
+            out,
+        } => cmd_research_export(&cli, start, end, streams.as_deref(), *tz_offset, out),
         Command::Redecode => {
             let store = Store::open(&cli.db)?;
             let (decoded, total) = store.redecode()?;
@@ -377,6 +541,7 @@ async fn main() -> Result<()> {
         Command::FeatureStatus => cmd_feature_status(&cli, &key).await,
         Command::Dashboard {
             port,
+            gui,
             tz_offset,
             sex,
             age,
@@ -396,15 +561,82 @@ async fn main() -> Result<()> {
             dna::set_genomes_dir(dna_files.clone());
             // where the /blood explorer reads and caches local lab PDFs
             blood::set_files_dir(blood_files.clone());
-            dashboard::serve(
-                *port,
+
+            let bind_port = if *gui {
+                find_available_port(*port)
+            } else {
+                *port
+            };
+
+            let server = dashboard::serve(
+                bind_port,
                 cli.db.clone(),
                 *tz_offset,
                 cli.name.clone(),
                 cli.key_file.clone(),
                 seed,
-            )
-            .await
+            );
+
+            #[cfg(feature = "appimage")]
+            if *gui {
+                tokio::spawn(server);
+                let url = format!("http://127.0.0.1:{bind_port}");
+                for _ in 0..50 {
+                    if ureq::get(&url).call().is_ok() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                return gui::run(&url, "Open Health");
+            }
+
+            #[cfg(not(feature = "appimage"))]
+            if *gui {
+                return Err(anyhow!("CLI was compiled without GUI support (missing --features appimage)"));
+            }
+
+            server.await
+        }
+        #[cfg(feature = "appimage")]
+        Command::App {
+            port,
+            tz_offset,
+            sex,
+            age,
+            height,
+            weight,
+            dna_files,
+            blood_files,
+        } => {
+            let seed = dashboard::Demographics {
+                sex: sex.chars().next().unwrap_or('M').to_ascii_uppercase(),
+                age: *age,
+                height_m: *height,
+                weight_kg: *weight,
+                ring_size: 10.0,
+            };
+            dna::set_genomes_dir(dna_files.clone());
+            blood::set_files_dir(blood_files.clone());
+
+            let bind_port = find_available_port(*port);
+            let server = dashboard::serve(
+                bind_port,
+                cli.db.clone(),
+                *tz_offset,
+                cli.name.clone(),
+                cli.key_file.clone(),
+                seed,
+            );
+
+            tokio::spawn(server);
+            let url = format!("http://127.0.0.1:{bind_port}");
+            for _ in 0..50 {
+                if ureq::get(&url).call().is_ok() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            gui::run(&url, "Open Health")
         }
     }
 }
@@ -548,7 +780,7 @@ async fn cmd_feature_status(cli: &Cli, key: &Option<[u8; 16]>) -> Result<()> {
 /// runs the model in-process via LibTorch; otherwise it shells out to the
 /// equivalent `tools/run_activity_model.py`. Either way the model — not a
 /// heuristic — produces the labels.
-fn cmd_sessions(cli: &Cli, tz_offset: i64, threshold: f64, json: bool) -> Result<()> {
+fn cmd_sessions(cli: &Cli, tz_offset: f64, threshold: f64, json: bool) -> Result<()> {
     // The runner is owned by open_health. Private model files may be supplied
     // separately (OURA_MODELS_DIR) or live in the sibling open_oura checkout.
     let root = pyrunner::require_repo_root(
@@ -595,7 +827,7 @@ fn cmd_sessions(cli: &Cli, tz_offset: i64, threshold: f64, json: bool) -> Result
 /// tools/score_sleep.py (SleepNet hypnogram + calibrated contributor curves +
 /// combiner weights). Always shells out to Python, which already owns the torch
 /// model path; there is no native LibTorch backend for the scorer.
-fn cmd_sleep_score(cli: &Cli, tz_offset: i64, csv: Option<PathBuf>, json: bool) -> Result<()> {
+fn cmd_sleep_score(cli: &Cli, tz_offset: f64, csv: Option<PathBuf>, json: bool) -> Result<()> {
     let root =
         pyrunner::require_repo_root(Path::new("tools/score_sleep.py"), "tools/score_sleep.py")?;
     let db = pyrunner::resolve_db(&cli.db)?;
@@ -629,7 +861,7 @@ fn cmd_sleep_score(cli: &Cli, tz_offset: i64, csv: Option<PathBuf>, json: bool) 
 /// Readiness Score live from ring data: rebuild the daily_summary + rolling
 /// baselines (tools/build_daily.py), then score with the calibrated curves
 /// (tools/score_readiness.py). Both run via the Python venv with torch.
-fn cmd_readiness_score(cli: &Cli, tz_offset: i64, json: bool) -> Result<()> {
+fn cmd_readiness_score(cli: &Cli, tz_offset: f64, json: bool) -> Result<()> {
     let root = pyrunner::require_repo_root(
         Path::new("tools/score_readiness.py"),
         "tools/score_readiness.py",
@@ -743,7 +975,7 @@ async fn cmd_pair(cli: &Cli) -> Result<()> {
     let out = cli
         .key_file
         .clone()
-        .unwrap_or_else(|| PathBuf::from(format!("oura-{serial}.key")));
+        .unwrap_or_else(|| cli.db.with_file_name(format!("oura-{serial}.key")));
 
     // Persist the key before installing it, so a crash mid-pair never loses the
     // only copy of a key that may already be live on the ring.
@@ -825,34 +1057,44 @@ async fn drain_events_into_store(
 ) -> Result<(u32, u32)> {
     let db_err = std::cell::RefCell::new(None);
     let cursor_advanced = std::cell::Cell::new(false);
+    // Events are buffered per batch and committed with the cursor in ONE
+    // transaction. Row-by-row autocommit under WAL + synchronous=FULL costs an
+    // fsync per event, which made 255-event legacy (Gen 3) batches crawl on slow
+    // storage (same as open_oura's CLI).
+    let pending = std::cell::RefCell::new(Vec::new());
+    let batch_started = std::cell::Cell::new(std::time::Instant::now());
     let outcome = client
         .drain_events(
             cursor,
             |ev| {
-                if db_err.borrow().is_some() {
-                    return false;
-                }
-                match store.insert_event(serial, ev) {
-                    Ok(true) => inserted.set(inserted.get() + 1),
-                    Ok(false) => {}
-                    Err(e) => *db_err.borrow_mut() = Some(e),
-                }
-                db_err.borrow().is_none()
+                pending.borrow_mut().push(ev.clone());
+                true
             },
             |p| {
-                if db_err.borrow().is_some() {
-                    return false;
+                let link = batch_started.get().elapsed();
+                let db_started = std::time::Instant::now();
+                let events = std::mem::take(&mut *pending.borrow_mut());
+                match store.commit_batch(serial, &events, p.next_cursor) {
+                    Ok(n) => {
+                        inserted.set(inserted.get() + n);
+                        cursor_advanced.set(true);
+                    }
+                    Err(e) => {
+                        *db_err.borrow_mut() = Some(e);
+                        return false;
+                    }
                 }
-                match store.set_cursor(serial, p.next_cursor) {
-                    Ok(()) => cursor_advanced.set(true),
-                    Err(e) => *db_err.borrow_mut() = Some(e),
-                }
+                // Per-batch split: tells a slow BLE link apart from slow storage.
                 println!(
-                    "  … {} events so far, ~{:.1} KB left on ring",
+                    "  … {} events so far, ~{:.1} KB left on ring ({} in batch: link {:.1}s, db {:.2}s)",
                     p.events_synced,
-                    p.bytes_left as f64 / 1024.0
+                    p.bytes_left as f64 / 1024.0,
+                    events.len(),
+                    link.as_secs_f64(),
+                    db_started.elapsed().as_secs_f64(),
                 );
-                db_err.borrow().is_none()
+                batch_started.set(std::time::Instant::now());
+                true
             },
         )
         .await?;
@@ -880,8 +1122,21 @@ async fn cmd_sync(cli: &Cli, key: &Option<[u8; 16]>, sync_time: bool) -> Result<
         .context("running app-style stream setup")?;
 
     if sync_time {
-        client.sync_time_app().await.context("syncing time")?;
+        // Same order as the iOS app: the official-app counter form, then the older
+        // unix+timezone form. The anchor event this writes is what dates the history;
+        // a failure is worth a warning, not a failed sync.
+        if let Err(e) = client.sync_time_app().await {
+            tracing::debug!("app-style time sync failed ({e}); trying the legacy form");
+            if let Err(e) = client.sync_time().await {
+                eprintln!(
+                    "warning: could not align the ring clock ({e}); recent nights may stay undated"
+                );
+            }
+        }
     }
+    // Like the iOS app: ask the ring to postprocess its sleep before the drain, so a
+    // finished night's bedtime_period lands in this sync instead of the next one.
+    let _ = client.check_sleep_analysis(false).await;
 
     let serial = client.serial().await.unwrap_or_else(|_| "unknown".into());
     let info = client.firmware().await.ok();
@@ -915,6 +1170,14 @@ async fn cmd_sync(cli: &Cli, key: &Option<[u8; 16]>, sync_time: bool) -> Result<
         next_cursor
     );
 
+    // Same fallback anchor the iOS sync writes (`phone_anchors` table): without it a
+    // CLI-synced DB has no wall-clock point on the near side of a battery brownout.
+    if let Some((ring_ds, now)) = phone_anchor_coords(events_synced, next_cursor) {
+        if let Err(e) = store.insert_phone_anchor(&serial, ring_ds, now) {
+            eprintln!("  … phone anchor not saved: {e}");
+        }
+    }
+
     // While connected + authed, snapshot the real on-ring feature modes so the
     // dashboard can show actual on/off (not just "events seen recently"). Best-effort:
     // written next to the DB as feature_modes.json; a read failure never fails the sync.
@@ -941,6 +1204,18 @@ async fn cmd_sync(cli: &Cli, key: &Option<[u8; 16]>, sync_time: bool) -> Result<
 
     let _ = client.transport().disconnect().await;
     Ok(())
+}
+
+/// Pair the newest drained ring timestamp with the host clock for `phone_anchors`.
+fn phone_anchor_coords(events_synced: u32, next_cursor: u32) -> Option<(u32, u32)> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u32::try_from(d.as_secs()).ok())?;
+    if events_synced == 0 || next_cursor == 0 {
+        return None;
+    }
+    Some((next_cursor - 1, now))
 }
 
 async fn cmd_latest(cli: &Cli, key: &Option<[u8; 16]>) -> Result<()> {
@@ -1380,7 +1655,7 @@ async fn rdata_sweep(client: &OuraClient<BleTransport>) -> Result<()> {
     let (_, idle) = client.rdata_state().await?;
     println!("baseline idle status = {idle}\n");
     for (label, types, start, cur) in variants {
-        let (csub, cst) = client.rdata_configure(types, *start, *cur).await?;
+        let (csub, cst) = client.rdata_configure(*types, *start, *cur).await?;
         tokio::time::sleep(Duration::from_millis(500)).await;
         let (ssub, sst) = client.rdata_state().await?;
         let engaged = sst != idle;
@@ -1409,7 +1684,8 @@ async fn cmd_events(cli: &Cli) -> Result<()> {
         return Ok(());
     }
     for serial in serials {
-        println!("Device {serial}:");
+        let (raw, decoded) = store.serial_event_totals(&serial)?;
+        println!("Device {serial} ({raw} raw, {decoded} decoded):");
         for (name, count) in store.event_counts(&serial)? {
             println!("  {count:>6}  {name}");
         }
@@ -1419,7 +1695,31 @@ async fn cmd_events(cli: &Cli) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::is_rejected_history_cursor;
+    use super::*;
+
+    #[test]
+    fn timezone_parser_preserves_fractional_overrides() {
+        for hours in [5.5, 5.75, -3.5] {
+            let cli = Cli::try_parse_from(["oura", "dashboard", "--tz-offset", &hours.to_string()]).unwrap();
+            let Command::Dashboard { tz_offset, .. } = cli.command else { panic!("wrong command") };
+            assert_eq!(tz_offset, hours);
+        }
+        assert!(Cli::try_parse_from(["oura", "dashboard", "--tz-offset", "NaN"]).is_err());
+    }
+
+    #[test]
+    fn discovery_finds_pairing_key_and_requires_disambiguation() {
+        let dir = std::env::temp_dir().join(format!("oura-key-discovery-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("oura.db");
+        std::fs::write(dir.join("oura-S1.key"), "test").unwrap();
+        assert_eq!(discover_key(&db).unwrap(), Some(dir.join("oura-S1.key")));
+        std::fs::write(dir.join("oura-S2.key"), "test").unwrap();
+        assert!(discover_key(&db).is_err());
+        std::fs::write(dir.join("oura.key"), "test").unwrap();
+        assert_eq!(discover_key(&db).unwrap(), Some(dir.join("oura.key")));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn recognizes_ring5_rejected_history_cursor() {
@@ -1428,4 +1728,65 @@ mod tests {
         ));
         assert!(!is_rejected_history_cursor("BLE link lost mid-batch"));
     }
+
+    #[test]
+    fn generate_key_uses_os_csprng() {
+        let k1 = generate_key().unwrap();
+        let k2 = generate_key().unwrap();
+        assert_ne!(k1, [0u8; 16]);
+        assert_ne!(k1, k2);
+    }
+}
+
+/// `YYYY-MM-DDTHH:MM[:SS]` at `tz` hours from UTC, or plain unix seconds.
+fn parse_local_time(s: &str, tz: f64) -> Result<f64> {
+    if let Ok(unix) = s.parse::<f64>() {
+        return Ok(unix);
+    }
+    let bad = || anyhow!("expected YYYY-MM-DDTHH:MM or unix seconds, got {s:?}");
+    let (date, time) = s.split_once(['T', ' ']).ok_or_else(bad)?;
+    let d: Vec<i64> = date.split('-').map(|x| x.parse()).collect::<Result<_, _>>().map_err(|_| bad())?;
+    let t: Vec<i64> = time.split(':').map(|x| x.parse()).collect::<Result<_, _>>().map_err(|_| bad())?;
+    if d.len() != 3 || !(2..=3).contains(&t.len()) {
+        return Err(bad());
+    }
+    let days = oura_summary::days_from_civil(d[0], d[1] as u32, d[2] as u32);
+    let local = days * 86_400 + t[0] * 3600 + t[1] * 60 + t.get(2).copied().unwrap_or(0);
+    Ok(local as f64 - tz * 3600.0)
+}
+
+fn cmd_research_export(
+    cli: &Cli,
+    start: &str,
+    end: &str,
+    streams: Option<&str>,
+    tz: f64,
+    out: &std::path::Path,
+) -> Result<()> {
+    use oura_summary::research_export::{self as rx, Stream};
+    let streams = match streams {
+        None => Stream::ALL.to_vec(),
+        Some(list) => list
+            .split(',')
+            .map(|id| Stream::from_id(id).ok_or_else(|| anyhow!("unknown stream {id:?}")))
+            .collect::<Result<_>>()?,
+    };
+    let req = rx::Request {
+        start_unix: parse_local_time(start, tz)?,
+        end_unix: parse_local_time(end, tz)?,
+        streams,
+        tz_offset_hours: tz,
+    };
+    let export = rx::build(&cli.db, &req)?;
+    if out.extension().is_some_and(|e| e == "zip") {
+        std::fs::write(out, rx::to_zip(&export, &rx::bundle_name(req.start_unix, tz))?)?;
+    } else {
+        std::fs::create_dir_all(out)?;
+        for (name, body) in &export.files {
+            std::fs::write(out.join(name), body)?;
+        }
+    }
+    println!("{}", serde_json::to_string_pretty(&export.manifest["rows"])?);
+    println!("Wrote {}", out.display());
+    Ok(())
 }

@@ -3,23 +3,24 @@
 #include <stdint.h>
 #include <sqlite3.h> // surfaced to Swift via the bridging header (no SQLite3 module needed)
 
-// Run SleepNet (moonstone) via the LibTorch lite interpreter on-device and return
-// the per-30s hypnogram stage codes (1=DEEP 2=LIGHT 3=REM 4=WAKE), matching
-// tools/run_sleep_model.py. The models bake their own preprocessing into the graph,
-// so the caller only supplies the raw input tensors (built in SleepStaging.swift).
-//
-// `ibi_val` is row-major n_ibi×3 (ibi_ms, amplitude, valid); acm/temp values are
-// n×1. Timestamps are absolute epoch-ms (int64). Stage codes are written to
-// `out_stages` (up to `max_out`); returns the count written, or -1 on failure.
+// Run Oura's NSSA sleep stager (sleepstaging_2_6_0.ptl) on one ring bedtime and
+// return its per-30s stage codes (1=DEEP 2=LIGHT 3=REM 4=WAKE) and epoch start
+// stamps (ms), matching tools/nssa_stager.py. Inputs as built by SleepStaging.swift
+// (twin of tools/nssa_inputs.py): acm_val n×6 [madIqr, madMax, madTmean, faIqr,
+// faMax, faMean], ibi_val n×3 [ibi, amplitude, validity] (ecore-corrected),
+// temp_val n, demographics [age, bmi, sex]. Returns the epoch count or -1.
 #ifdef __cplusplus
 extern "C" {
 #endif
-int oura_sleepnet(const char *model_path,
-                  const int64_t *ibi_ts, const float *ibi_val, int n_ibi,
-                  const int64_t *acm_ts, const float *acm_val, int n_acm,
-                  const int64_t *temp_ts, const float *temp_val, int n_temp,
-                  int64_t bedtime_start_ms, int64_t bedtime_end_ms,
-                  int *out_stages, int max_out);
+int oura_nssa(const char *model_path,
+              const int64_t *acm_ts, const float *acm_val, int n_acm,
+              const int64_t *ibi_ts, const float *ibi_val, int n_ibi,
+              const int64_t *temp_ts, const float *temp_val, int n_temp,
+              const float *demographics, int64_t bedtime_start_ms, int64_t bedtime_end_ms,
+              int *out_stages, int64_t *out_timestamps_ms, int max_out);
+// Where `oura_ops::oura_sleep_classifier` reads its forest (bundled
+// sleepstaging_2_6_0_classifier.bin, see tools/extract_nssa_classifier.py).
+void oura_nssa_set_classifier_path(const char *path);
 
 // Cardiovascular age (cva_2_1_0): forward(ppg [n_segs×1500] f32, demo [1×5] f32) →
 // (vascular_age, …, pwv, …). `ppg` is row-major; `demo` is [sex(-1/0/1), height_m,
@@ -32,6 +33,9 @@ int oura_cva(const char *model_path, const float *ppg, int n_segs, const float *
 //   temp[n_temp×2], hr[n_hr×2], None, None, threshold, min_duration, 0.0). Writes
 // workouts row-major into out_workouts (max_rows × 9 =
 // [start_min, end_min, is_workout, id1,p1, id2,p2, id3,p3]); returns rows / -1.
+// Last activity/step-decoder error on this thread; copy before the next call.
+const char *oura_activity_last_error(void);
+
 int oura_activity(const char *model_path, const float *context, const float *user,
                   const float *met, int n_met, const float *step, int n_step,
                   const float *motion, int n_motion,
@@ -56,6 +60,9 @@ int oura_stepmotion(const char *model_path, const int64_t *timestamps_ms,
 // out_biomarkers (16 floats). Returns 0 / -1.
 int oura_illness(const char *model_path, const float *series, const float *scalars,
                  double *out_score, int *out_decision, float *out_biomarkers);
+// Free every loaded model module (they reload on next use). Waits for a running
+// inference to finish, so call it off the main thread.
+void oura_torch_release(void);
 #ifdef __cplusplus
 }
 #endif

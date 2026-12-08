@@ -11,12 +11,13 @@ name = "oura"
 path = "src/main.rs"
 
 [dependencies]
-oura-protocol = { git = "https://github.com/Th0rgal/open_oura", rev = "b1b52a0da36a592d5fe8967b0024dcc40d5c746f" }
-oura-link = { git = "https://github.com/Th0rgal/open_oura", rev = "b1b52a0da36a592d5fe8967b0024dcc40d5c746f" }
-oura-store = { git = "https://github.com/Th0rgal/open_oura", rev = "b1b52a0da36a592d5fe8967b0024dcc40d5c746f" }
+oura-protocol = { git = "https://github.com/Th0rgal/open_oura", rev = "ef5d6c3ac1b22e320a096dcfe4480fc10907ef6f" }
+oura-link = { git = "https://github.com/Th0rgal/open_oura", rev = "ef5d6c3ac1b22e320a096dcfe4480fc10907ef6f" }
+oura-store = { git = "https://github.com/Th0rgal/open_oura", rev = "ef5d6c3ac1b22e320a096dcfe4480fc10907ef6f" }
 oura-summary = { path = "../oura-summary" }
 oura-dna = { path = "../oura-dna" }
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
+libc = "0.2"
 tokio = { version = "1", features = ["full"] }
 anyhow = "1"
 hex = "0.4"
@@ -30,9 +31,14 @@ sha2 = "0.10"
 ureq = { version = "2", default-features = false, features = ["tls"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+getrandom = "0.3"
 tch = { version = "=0.22.0", optional = true } # pinned to libtorch 2.9.0 (repo venv)
+wry = { version = "0.57", optional = true }
+tao = { version = "0.37", optional = true }
 
 [features]
+default = []
+appimage = ["dep:wry", "dep:tao"]
 # Run the activity model in-process via LibTorch instead of shelling out to
 # tools/run_activity_model.py. On Apple Silicon the only libtorch is the pip
 # wheel, so the repo venv is aligned to torch 2.9.0 — the exact version tch 0.22

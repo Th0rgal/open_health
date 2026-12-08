@@ -19,7 +19,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from epoch_time import build_epochs, make_unix_s
+from epoch_time import build_epochs, clock_events_relation, is_dated, make_unix_s
 from respiratory_rate import respiratory_rate
 
 REPO = Path(__file__).resolve().parent.parent
@@ -57,8 +57,9 @@ def civil(days):
 
 def load(db):
     con = sqlite3.connect(str(db))
+    rel = clock_events_relation(con)
     rows = con.execute(
-        "SELECT ring_timestamp, tag, decoded_json, captured_unix FROM events "
+        f"SELECT ring_timestamp, tag, decoded_json, captured_unix FROM {rel} "
         "WHERE decoded_json IS NOT NULL ORDER BY captured_unix, id"
     ).fetchall()
     con.close()
@@ -106,9 +107,13 @@ def nightly_biometrics(rows, unix_s, tz, windows):
             step = float(d.get("interval_min", 5)) * 60.0
             rm = d.get("rmssd_ms") or []
             hb = d.get("hr_bpm") or []
+            # `base` is the packet's LAST average; earlier ones walk back by `step`
+            # each (same rule as nssa_inputs/research_export). Walking forward would
+            # shift the series late by the packet span (~30 min for 7 samples).
+            n = len(rm)
             for i, r in enumerate(rm):
                 if r and r > 0:
-                    hrv_t.append(base + i * step)
+                    hrv_t.append(base - (n - 1 - i) * step)
                     hrv_rmssd.append(float(r))
                     hrv_hr.append(float(hb[i]) if i < len(hb) else float("nan"))
         elif tag in TEMP_TAGS:
@@ -183,8 +188,10 @@ def series(per_day, sed, rest, anchor):
     # nightly temp deviation vs personal baseline (median of available skin temps)
     base_temp = np.nanmedian(skin) if np.isfinite(skin).any() else nan
     temp_dev = (skin - base_temp).reshape(N_DAYS, 1).astype(np.float32)
-    sed_c = col(lambda d: float(sed.get(d, nan)))
-    rest_c = col(lambda d: float(rest.get(d, nan)))
+    # Oura pairs each night with the full day before it (activityMap.get(day.minusDays(1))),
+    # not the wake day's partial morning — see illness-detection.md §2.
+    sed_c = col(lambda d: float(sed.get(d - 1, nan)))
+    rest_c = col(lambda d: float(rest.get(d - 1, nan)))
     return breath, avg_hr, low_hr, hrv, temp_dev, sed_c, rest_c, skin, base_temp
 
 
@@ -200,6 +207,9 @@ def run(db, tz, profile):
         return {"available": False, "status": "NO_DATA"}
     epochs = build_epochs(rows)
     unix_s = make_unix_s(epochs)
+    # Undated data (an untrustworthy boot clock) belongs to no night or day; mirrors
+    # the shared summary and the iOS IllnessModel.
+    rows = [row for row in rows if is_dated(epochs, row[0], row[3])]
 
     windows = bed_windows(rows, unix_s)
     per_day = nightly_biometrics(rows, unix_s, tz, windows)

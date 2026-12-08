@@ -1,9 +1,10 @@
-// Objective-C++ bridge: run SleepNet (moonstone) through the LibTorch lite
-// interpreter on iOS. Mirrors the input order of tools/run_sleep_model.py:
-//   forward(bedtime, ibi_val, ibi_ts, acm_val, acm_ts, temp_val, temp_ts,
-//           spo2_val, spo2_ts, scalars, tst)
-// and reads stages from output tuple element 1, column 0 (staging[:, 0]).
+// Objective-C++ bridge: run Oura's models through the LibTorch lite interpreter on
+// iOS. Sleep staging is NSSA (sleepstaging_2_6_0), mirroring tools/nssa_stager.py:
+//   forward(acm_values, acm_ts, ibi_values, ibi_ts, temp_values, temp_ts, scalars, bedtime)
+// with its five oura_ops custom ops registered below on top of NssaOps.c.
 #import "TorchBridge.h"
+#include "NssaOps.h"
+#include <torch/library.h>
 #import <Foundation/Foundation.h>
 #include <torch/csrc/jit/mobile/import.h>
 #include <torch/csrc/jit/mobile/module.h>
@@ -20,6 +21,24 @@
 // LibTorch lite is not safe to call concurrently. Hiking days (large tensors)
 // plus four models used to race here and abort the process.
 static std::mutex g_torch;
+
+// One loaded module per model, reused across calls (ActivityModel calls once per
+// day) and dropped by oura_torch_release() once a model pass is over. Kept for the
+// process lifetime, they held ~280 MB while the app sat suspended, where iOS
+// terminates the largest apps first under memory pressure.
+struct ModuleSlot {
+    std::unique_ptr<torch::jit::mobile::Module> module;
+    std::string path;
+};
+static ModuleSlot g_sleepnet, g_cva, g_activity, g_stepmotion, g_illness;
+
+void oura_torch_release(void) {
+    std::lock_guard<std::mutex> lock(g_torch);
+    for (ModuleSlot *slot : {&g_sleepnet, &g_cva, &g_activity, &g_stepmotion, &g_illness}) {
+        slot->module.reset();
+        slot->path.clear();
+    }
+}
 
 static torch::jit::mobile::Module &cachedModule(const char *path,
                                                 std::unique_ptr<torch::jit::mobile::Module> &slot,
@@ -41,53 +60,138 @@ static at::Tensor blobFloat2d(const float *p, int64_t rows, int64_t cols) {
     return at::from_blob((void *)p, {rows, cols}, at::kFloat).clone();
 }
 
-int oura_sleepnet(const char *model_path,
-                  const int64_t *ibi_ts, const float *ibi_val, int n_ibi,
-                  const int64_t *acm_ts, const float *acm_val, int n_acm,
-                  const int64_t *temp_ts, const float *temp_val, int n_temp,
-                  int64_t bedtime_start_ms, int64_t bedtime_end_ms,
-                  int *out_stages, int max_out) {
-    if (!model_path || !out_stages || max_out <= 0 || n_ibi <= 0) return -1;
+// ---- NSSA (sleepstaging_2_6_0): Oura's custom ops, implemented on NssaOps.c ------
+// Schemas match tools/nssa_ops.py; the .ptl calls them by name through the dispatcher.
+static std::mutex g_classifier_lock;
+static std::vector<uint8_t> g_classifier_blob;
+static std::string g_classifier_path;
+
+void oura_nssa_set_classifier_path(const char *path) {
+    std::lock_guard<std::mutex> lock(g_classifier_lock);
+    if (path && g_classifier_path != path) {
+        g_classifier_path = path;
+        g_classifier_blob.clear();
+    }
+}
+
+static const std::vector<uint8_t> &classifierBlob() {
+    std::lock_guard<std::mutex> lock(g_classifier_lock);
+    if (g_classifier_blob.empty() && !g_classifier_path.empty()) {
+        FILE *f = fopen(g_classifier_path.c_str(), "rb");
+        if (f) {
+            fseek(f, 0, SEEK_END);
+            long n = ftell(f);
+            fseek(f, 0, SEEK_SET);
+            if (n > 0) {
+                g_classifier_blob.resize((size_t)n);
+                if (fread(g_classifier_blob.data(), 1, (size_t)n, f) != (size_t)n) g_classifier_blob.clear();
+            }
+            fclose(f);
+        }
+    }
+    return g_classifier_blob;
+}
+
+static std::tuple<at::Tensor, at::Tensor> op_create_windows(const at::Tensor &timestamps, double window_s) {
+    auto ts = timestamps.reshape({-1}).to(at::kLong).contiguous();
+    const int64_t n_ts = ts.numel();
+    if (n_ts == 0) return {at::zeros({0, 1}, at::kLong), at::full({0, 4}, -1, at::kLong)};
+    const int64_t n = std::max<int64_t>(0, nssa_create_windows(ts.data_ptr<int64_t>(), n_ts, window_s, nullptr, nullptr));
+    auto wts = at::zeros({n}, at::kLong);
+    auto rows = at::full({n, 4}, -1, at::kLong);
+    if (n > 0) nssa_create_windows(ts.data_ptr<int64_t>(), n_ts, window_s, wts.data_ptr<int64_t>(), rows.data_ptr<int64_t>());
+    return {wts.reshape({-1, 1}), rows};
+}
+
+static at::Tensor op_find_indices(const at::Tensor &x, const at::Tensor &xnew) {
+    auto xs = x.reshape({-1}).to(at::kLong).contiguous();
+    auto vs = xnew.reshape({-1}).to(at::kLong).contiguous();
+    auto out = at::zeros({vs.numel()}, at::kLong);
+    if (nssa_find_indices(xs.data_ptr<int64_t>(), xs.numel(), vs.data_ptr<int64_t>(), vs.numel(),
+                          out.data_ptr<int64_t>()) != 0)
+        throw std::runtime_error("oura_find_indices: native code would read past x");
+    return out.reshape(xnew.sizes());
+}
+
+static at::Tensor op_biquad_cascade(const at::Tensor &sos, const at::Tensor &x) {
+    auto s = sos.to(at::kFloat).contiguous();
+    auto v = x.to(at::kFloat).reshape({-1}).contiguous();
+    auto out = at::empty_like(v);
+    if (s.size(0) > 64) throw std::runtime_error("oura_biquad_cascade: too many sections");
+    nssa_biquad_cascade(s.data_ptr<float>(), s.size(0), v.data_ptr<float>(), v.numel(), out.data_ptr<float>());
+    return out.reshape(x.sizes()).to(x.scalar_type());
+}
+
+static at::Tensor op_find_peaks(const at::Tensor &x) {
+    auto v = x.to(at::kFloat).reshape({-1}).contiguous();
+    auto out = at::zeros({std::max<int64_t>(v.numel() / 2, 1)}, at::kLong);
+    const int64_t m = nssa_find_peaks(v.data_ptr<float>(), v.numel(), out.data_ptr<int64_t>());
+    return out.slice(0, 0, m).clone();
+}
+
+static at::Tensor op_sleep_classifier(const at::Tensor &features) {
+    auto f = features.to(at::kFloat).contiguous();
+    if (f.dim() != 2 || f.size(1) != 182) throw std::runtime_error("oura_sleep_classifier expects [N,182]");
+    const auto &blob = classifierBlob();
+    if (blob.empty()) throw std::runtime_error("oura_sleep_classifier: classifier blob missing");
+    auto out = at::empty({f.size(0), 4}, at::kFloat);
+    if (f.size(0) > 0 &&
+        nssa_classifier_predict(blob.data(), (int64_t)blob.size(), f.data_ptr<float>(), f.size(0), f.size(1),
+                                out.data_ptr<float>()) != 0)
+        throw std::runtime_error("oura_sleep_classifier: bad classifier blob");
+    return out;
+}
+
+// The lite build ships no Conjugate/Negative fallbacks, yet NSSA's graph routes a
+// few real-valued ops (numpy_T + mul in its smoothing) through those keys. Real
+// tensors never carry the conj/neg bits, so passing through is exact.
+TORCH_LIBRARY_IMPL(_, Conjugate, m) { m.fallback(torch::CppFunction::makeFallthrough()); }
+TORCH_LIBRARY_IMPL(_, Negative, m) { m.fallback(torch::CppFunction::makeFallthrough()); }
+
+TORCH_LIBRARY(oura_ops, m) {
+    m.def("oura_create_windows(Tensor timestamps, float window_s) -> (Tensor, Tensor)", op_create_windows);
+    m.def("oura_find_indices(Tensor x, Tensor xnew) -> Tensor", op_find_indices);
+    m.def("oura_biquad_cascade(Tensor sos, Tensor x) -> Tensor", op_biquad_cascade);
+    m.def("oura_find_peaks(Tensor x) -> Tensor", op_find_peaks);
+    m.def("oura_sleep_classifier(Tensor features) -> Tensor", op_sleep_classifier);
+}
+
+int oura_nssa(const char *model_path,
+              const int64_t *acm_ts, const float *acm_val, int n_acm,
+              const int64_t *ibi_ts, const float *ibi_val, int n_ibi,
+              const int64_t *temp_ts, const float *temp_val, int n_temp,
+              const float *demographics, int64_t bedtime_start_ms, int64_t bedtime_end_ms,
+              int *out_stages, int64_t *out_timestamps_ms, int max_out) {
+    if (!model_path || !demographics || !out_stages || !out_timestamps_ms || max_out <= 0
+        || n_acm <= 0 || n_ibi <= 0 || n_temp <= 0) return -1;
     std::lock_guard<std::mutex> lock(g_torch);
     try {
-        static std::unique_ptr<torch::jit::mobile::Module> cached;
-        static std::string cached_path;
-        auto &m = cachedModule(model_path, cached, cached_path);
-
-        auto ibi_ts_t = blobLong(ibi_ts, n_ibi);
-        auto ibi_val_t = blobFloat2d(ibi_val, n_ibi, 3);
-        auto acm_ts_t = blobLong(acm_ts, n_acm);
-        auto acm_val_t = blobFloat2d(acm_val, n_acm, 1);
-        auto temp_ts_t = blobLong(temp_ts, n_temp);
-        auto temp_val_t = blobFloat2d(temp_val, n_temp, 1);
-
+        auto &m = cachedModule(model_path, g_sleepnet.module, g_sleepnet.path);
         int64_t bt[2] = {bedtime_start_ms, bedtime_end_ms};
-        auto bedtime = blobLong(bt, 2);
-        auto spo2_val = at::empty({0, 1}, at::kFloat);
-        auto spo2_ts = at::empty({0}, at::kLong);
-        float sc[5] = {35.f, 25.f, 0.f, 0.f, 0.f};
-        auto scalars = at::from_blob(sc, {5}, at::kFloat).clone();
-        float tstv[1] = {300.f};
-        auto tst = at::from_blob(tstv, {1}, at::kFloat).clone();
-
-        std::vector<c10::IValue> inputs{bedtime, ibi_val_t, ibi_ts_t, acm_val_t, acm_ts_t,
-                                        temp_val_t, temp_ts_t, spo2_val, spo2_ts, scalars, tst};
+        std::vector<c10::IValue> inputs{
+            blobFloat2d(acm_val, n_acm, 6), blobLong(acm_ts, n_acm),
+            blobFloat2d(ibi_val, n_ibi, 3), blobLong(ibi_ts, n_ibi),
+            at::from_blob((void *)temp_val, {n_temp}, at::kFloat).clone(), blobLong(temp_ts, n_temp),
+            at::from_blob((void *)demographics, {3}, at::kFloat).clone(), blobLong(bt, 2)};
         auto out = m.forward(inputs).toTuple();
-        auto staging = out->elements()[1].toTensor();           // [epochs, channels]
-        if (staging.dim() < 2 || staging.size(1) < 1) {
-            NSLog(@"oura_sleepnet: unexpected staging shape");
+        auto stages = out->elements()[1].toTensor();               // [epochs, 1 + 4 probs]
+        if (stages.dim() < 2 || stages.size(1) < 1) {
+            NSLog(@"oura_nssa: unexpected stage shape");
             return -1;
         }
-        auto col0 = staging.select(1, 0).to(at::kInt).contiguous();
-        int n = std::min<int>((int)col0.numel(), max_out);
-        const int *acc = col0.data_ptr<int>();
-        for (int i = 0; i < n; i++) out_stages[i] = acc[i];
-        if ((int)col0.numel() > max_out) {
-            NSLog(@"oura_sleepnet: truncated %d epochs to %d", (int)col0.numel(), max_out);
+        auto col0 = stages.select(1, 0).to(at::kDouble).round().to(at::kInt).contiguous();
+        auto timestamps = out->elements()[0].toTensor().to(at::kLong).reshape({-1}).contiguous();
+        if (timestamps.numel() != col0.numel() || col0.numel() > max_out) {
+            NSLog(@"oura_nssa: mismatched timestamps or output exceeds buffer");
+            return -1;
         }
+        const int n = (int)col0.numel();
+        const int64_t *ts = timestamps.data_ptr<int64_t>();
+        const int *acc = col0.data_ptr<int>();
+        for (int i = 0; i < n; i++) { out_timestamps_ms[i] = ts[i]; out_stages[i] = acc[i]; }
         return n;
     } catch (const std::exception &e) {
-        NSLog(@"oura_sleepnet: %s", e.what());
+        NSLog(@"oura_nssa: %s", e.what());
         return -1;
     }
 }
@@ -97,9 +201,7 @@ int oura_cva(const char *model_path, const float *ppg, int n_segs, const float *
     if (!model_path || !ppg || !demo || !out_vascular_age || !out_pwv || n_segs <= 0) return -1;
     std::lock_guard<std::mutex> lock(g_torch);
     try {
-        static std::unique_ptr<torch::jit::mobile::Module> cached;
-        static std::string cached_path;
-        auto &m = cachedModule(model_path, cached, cached_path);
+        auto &m = cachedModule(model_path, g_cva.module, g_cva.path);
         auto ppg_t = blobFloat2d(ppg, n_segs, 1500);
         auto demo_t = blobFloat2d(demo, 1, 5);
         auto out = m.forward({ppg_t, demo_t}).toTuple();
@@ -117,19 +219,29 @@ static at::Tensor mat(const float *p, int rows, int cols) {
     return rows > 0 ? blobFloat2d(p, rows, cols) : at::empty({0, cols}, at::kFloat);
 }
 
+// Swift copies this immediately after a failed synchronous call. Thread-local
+// storage avoids another queued model run overwriting the diagnostic.
+static thread_local std::string activity_error;
+const char *oura_activity_last_error(void) { return activity_error.c_str(); }
+static int activityFailure(const std::string &message) {
+    activity_error = message;
+    NSLog(@"%s", message.c_str());
+    return -1;
+}
+
 int oura_activity(const char *model_path, const float *context, const float *user,
                   const float *met, int n_met, const float *step, int n_step,
                   const float *motion, int n_motion,
                   const float *temp, int n_temp, const float *hr, int n_hr,
                   float threshold, float min_duration, float *out_workouts, int max_rows) {
-    if (!model_path || !context || !user || !out_workouts || max_rows <= 0) return -1;
+    activity_error.clear();
+    if (!model_path || !context || !user || !out_workouts || max_rows <= 0)
+        return activityFailure("activity: invalid model inputs or output buffer");
     std::lock_guard<std::mutex> lock(g_torch);
     try {
         // ActivityModel calls once per retained local day. Loading the 15 MB module
-        // for every day dominated sync time, so retain it for the process lifetime.
-        static std::unique_ptr<torch::jit::mobile::Module> cached;
-        static std::string cached_path;
-        auto &m = cachedModule(model_path, cached, cached_path);
+        // for every day dominated sync time, so keep it until oura_torch_release().
+        auto &m = cachedModule(model_path, g_activity.module, g_activity.path);
         auto context_t = at::from_blob((void *)context, {4}, at::kFloat).clone();
         auto user_t = at::from_blob((void *)user, {14}, at::kFloat).clone();
         auto met_t = mat(met, n_met, 2);
@@ -148,8 +260,7 @@ int oura_activity(const char *model_path, const float *context, const float *use
         auto workouts = out->elements()[0].toTensor().to(at::kFloat).contiguous();
         if (!workouts.defined() || workouts.numel() == 0) return 0;
         if (workouts.dim() != 2 || workouts.size(1) != 9) {
-            NSLog(@"oura_activity: unexpected workouts shape dim=%d", (int)workouts.dim());
-            return -1;
+            return activityFailure("activity: expected a workouts tensor with 9 columns, got rank " + std::to_string(workouts.dim()));
         }
         int n = std::min<int>((int)workouts.size(0), max_rows);
         const float *wp = workouts.data_ptr<float>();
@@ -159,21 +270,20 @@ int oura_activity(const char *model_path, const float *context, const float *use
         }
         return n;
     } catch (const std::exception &e) {
-        NSLog(@"oura_activity: %s", e.what());
-        return -1;
+        return activityFailure(std::string("activity: ") + e.what());
     }
 }
 
 int oura_stepmotion(const char *model_path, const int64_t *timestamps_ms,
                     const float *raw, int n_raw, int64_t *out_timestamps_ms,
                     float *out_features, int max_rows) {
-    if (!model_path || !timestamps_ms || !raw || !out_timestamps_ms || !out_features) return -1;
+    activity_error.clear();
+    if (!model_path || !timestamps_ms || !raw || !out_timestamps_ms || !out_features)
+        return activityFailure("step decoder: invalid model inputs or output buffer");
     if (n_raw <= 0 || max_rows <= 0) return 0;
     std::lock_guard<std::mutex> lock(g_torch);
     try {
-        static std::unique_ptr<torch::jit::mobile::Module> cached;
-        static std::string cached_path;
-        auto &m = cachedModule(model_path, cached, cached_path);
+        auto &m = cachedModule(model_path, g_stepmotion.module, g_stepmotion.path);
         auto timestamps = blobLong(timestamps_ms, n_raw);
         auto data = blobFloat2d(raw, n_raw, 27);
         auto result = m.forward({timestamps, data}).toTuple();
@@ -181,8 +291,7 @@ int oura_stepmotion(const char *model_path, const int64_t *timestamps_ms,
         auto out_data = result->elements()[1].toTensor().to(at::kFloat).contiguous();
         if (!out_data.defined() || out_data.numel() == 0) return 0;
         if (out_data.dim() != 2 || out_data.size(1) != 11) {
-            NSLog(@"oura_stepmotion: unexpected feature shape dim=%d", (int)out_data.dim());
-            return -1;
+            return activityFailure("step decoder: expected a feature tensor with 11 columns, got rank " + std::to_string(out_data.dim()));
         }
         int n = std::min<int>((int)out_data.size(0), max_rows);
         n = std::min<int>(n, (int)out_ts.numel());
@@ -195,8 +304,7 @@ int oura_stepmotion(const char *model_path, const int64_t *timestamps_ms,
         }
         return n;
     } catch (const std::exception &e) {
-        NSLog(@"oura_stepmotion: %s", e.what());
-        return -1;
+        return activityFailure(std::string("step decoder: ") + e.what());
     }
 }
 
@@ -205,9 +313,7 @@ int oura_illness(const char *model_path, const float *series, const float *scala
     if (!model_path || !series || !scalars || !out_score || !out_decision || !out_biomarkers) return -1;
     std::lock_guard<std::mutex> lock(g_torch);
     try {
-        static std::unique_ptr<torch::jit::mobile::Module> cached;
-        static std::string cached_path;
-        auto &m = cachedModule(model_path, cached, cached_path);
+        auto &m = cachedModule(model_path, g_illness.module, g_illness.path);
         const float nan = std::numeric_limits<float>::quiet_NaN();
         // 7 daily series -> [30,1] columns (index 0 = today)
         auto colf = [&](int k) { return blobFloat2d(series + k * 30, 30, 1); };

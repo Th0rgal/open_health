@@ -21,6 +21,8 @@ schemes:
     build:
       targets:
         OuraApp: all
+    test:
+      targets: [OuraAppTests]
     run:
       config: Debug
     archive:
@@ -28,8 +30,8 @@ schemes:
 
 settings:
   base:
-    MARKETING_VERSION: "0.1.1"
-    CURRENT_PROJECT_VERSION: "22"
+    MARKETING_VERSION: "0.1.2"
+    CURRENT_PROJECT_VERSION: "42"
     PRODUCT_BUNDLE_IDENTIFIER: md.thomas.openoura
     TARGETED_DEVICE_FAMILY: "1"   # iPhone only (no iPad multitasking orientation reqs)
     CODE_SIGN_STYLE: Automatic
@@ -72,8 +74,13 @@ targets:
       - path: OuraApp.swift
       - path: Models.swift
       - path: Core.swift
+      - path: WorkCoordinator.swift
       - path: Components.swift
       - path: Reports.swift
+      - path: DayExport.swift
+      - path: RawData.swift
+      - path: ResearchExport.swift
+      - path: HeartRate.swift
       - path: Theme.swift
       - path: BLETransport.swift
       - path: RingSync.swift
@@ -82,6 +89,10 @@ targets:
       - path: ModelCache.swift
       - path: ModelProgress.swift
       - path: SleepStaging.swift
+      - path: IbiCorrection.swift
+      - path: NssaOps.c
+        compilerFlags: [-ffp-contract=off]
+      - path: NssaOps.h
       - path: CvaModel.swift
       - path: ActivityModel.swift
       - path: IllnessModel.swift
@@ -95,7 +106,10 @@ targets:
       - path: Assets.xcassets
       # bundled models + data (gitignored local files). oura.db is temporary until the
       # on-device BLE sync lands — then the app builds its own DB from your ring.
-      - path: ../../../notes/models/mobile/sleepnet_moonstone_1_2_0.ptl
+      # NSSA sleep stager + its tree-ensemble classifier (tools/extract_nssa_classifier.py)
+      - path: ../../../notes/models/mobile/sleepstaging_2_6_0.ptl
+        buildPhase: resources
+      - path: ../../../notes/models/mobile/sleepstaging_2_6_0_classifier.bin
         buildPhase: resources
       - path: ../../../notes/models/mobile/cva_2_1_0.ptl
         buildPhase: resources
@@ -127,3 +141,15 @@ targets:
       - framework: ../libtorch-xcframeworks/libtorch_global_deps.xcframework
         embed: true
         codeSign: true
+
+  OuraAppTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: Tests
+    dependencies:
+      - target: OuraApp
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: TORCH

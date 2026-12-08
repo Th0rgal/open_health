@@ -30,24 +30,77 @@ struct FNV64 {
 struct ActivityDayEntry: Codable {
     var fp: String
     var sessions: [WorkoutSession]
+    /// Set when the model rejected these exact inputs; absent in older files.
+    var failed: Bool?
+}
+
+/// A single cached model result keyed by the fingerprint of its inputs (illness, CVA).
+struct FingerprintedEntry<Value: Codable>: Codable {
+    var fp: String
+    var value: Value
 }
 
 struct StagedNightEntry: Codable {
     var fp: String
     var stages: [Int]
+    /// Summary window that these cells were mapped onto. Missing in older caches.
+    var windowKey: String? = nil
+    /// "nssa" (Oura's sleepstaging model) or "signals" (our estimate when NSSA cannot run).
+    var source: String? = nil
+    /// Wall-clock start (unix s) of the first NSSA epoch (floor30 of the bedtime start).
+    var t0Unix: Double? = nil
 }
 
 private struct ModelCacheFile<Entry: Codable>: Codable {
     var version: Int
     var globalKey: String
     var entries: [String: Entry]
+    /// Cheap identity of the inputs the entries were computed from (e.g. the event
+    /// store's row count and last id). When it still matches, a model can return its
+    /// cached results without streaming the store at all.
+    var digest: String?
+    /// The last few generations written under other global keys, newest first.
+    /// Travelling out of a timezone and back (or undoing a profile edit) restores
+    /// them instead of recomputing the whole history twice. Absent in older files
+    /// and in files saved without `keepGenerations`.
+    var previous: [ModelCacheGeneration<Entry>]?
+}
+
+private struct ModelCacheGeneration<Entry: Codable>: Codable {
+    var globalKey: String
+    var entries: [String: Entry]
+    /// The completed-run digest that generation had, so coming back to its key can
+    /// take the digest fast path too. Absent in older files.
+    var digest: String?
+}
+
+private struct ModelCacheDigest: Codable {
+    var version: Int
+    var globalKey: String
+    var digest: String?
+    var previous: [ModelCacheGenerationDigest]?
+}
+
+private struct ModelCacheGenerationDigest: Codable {
+    var globalKey: String
+    var digest: String?
 }
 
 /// Mirrors SummaryCache: Application Support, serial queue, atomic writes.
 enum ModelCacheStore {
-    static let version = 2
+    // 8: SleepNet epochs aligned by their end time (every cached hypnogram had an
+    // unknown first epoch and was reported incomplete).
+    // 9: Historical raw `ring_start` (0x41) events and decoder migration invalidate
+    // ambiguous multi-reboot stall intervals.
+    // 10: Oura Gen 4 0x75 sleep_temp_event, 0x60/0x80 IBI deduplication, and N3 deep
+    // sleep recovery.
+    static let version = 11
+    static let cvaFile = "cva-model-cache.json"
+    static let illnessFile = "illness-model-cache.json"
     static let activityFile = "activity-model-cache.json"
     static let stagingFile = "sleep-staging-cache.json"
+    /// Generations kept besides the current one (see `ModelCacheFile.previous`).
+    static let previousGenerations = 2
     private static let queue = DispatchQueue(label: "md.thomas.openoura.model-cache", qos: .utility)
 
     private static func url(_ file: String) -> URL {
@@ -59,16 +112,65 @@ enum ModelCacheStore {
     /// Entries for `file`, or empty when missing / from another schema version /
     /// written under a different global key (profile, timezone, DB, app build).
     static func load<E: Codable>(_ file: String, globalKey: String) -> [String: E] {
-        guard let data = try? Data(contentsOf: url(file)),
-              let decoded = try? JSONDecoder().decode(ModelCacheFile<E>.self, from: data),
-              decoded.version == version, decoded.globalKey == globalKey
-        else { return [:] }
-        return decoded.entries
+        queue.sync {
+            guard let data = try? Data(contentsOf: url(file)) else { return [:] }
+            guard let decoded = try? JSONDecoder().decode(ModelCacheFile<E>.self, from: data) else {
+                dlog("models", "\(file): cache unreadable, recomputing everything")
+                return [:]
+            }
+            guard decoded.version == version else {
+                dlog("models", "\(file): cache discarded (schema v\(decoded.version)→v\(version)), recomputing everything")
+                return [:]
+            }
+            guard decoded.globalKey == globalKey else {
+                if let earlier = decoded.previous?.first(where: { $0.globalKey == globalKey }) {
+                    dlog("models", "\(file): restored \(earlier.entries.count) entries saved under global key \(globalKey.prefix(8)) (was \(decoded.globalKey.prefix(8)))")
+                    return earlier.entries
+                }
+                dlog("models", "\(file): cache discarded (global key \(decoded.globalKey.prefix(8))→\(globalKey.prefix(8)): profile, timezone or store changed), recomputing everything")
+                return [:]
+            }
+            return decoded.entries
+        }
     }
 
-    static func save<E: Codable>(_ file: String, globalKey: String, entries: [String: E]) {
-        let payload = ModelCacheFile(version: version, globalKey: globalKey, entries: entries)
+    /// The digest a complete run stored, or nil when the file is missing, stale or
+    /// was last written mid-run.
+    static func loadDigest(_ file: String, globalKey: String) -> String? {
+        queue.sync {
+            guard let data = try? Data(contentsOf: url(file)),
+                  let decoded = try? JSONDecoder().decode(ModelCacheDigest.self, from: data),
+                  decoded.version == version else { return nil }
+            if decoded.globalKey == globalKey { return decoded.digest }
+            return decoded.previous?.first(where: { $0.globalKey == globalKey })?.digest
+        }
+    }
+
+    /// Every entry is a finished, input-fingerprinted result, so it is worth keeping
+    /// even when the run around it is being cancelled (backgrounding mid-history
+    /// used to throw away every day computed so far and redo them on relaunch).
+    /// `digest` is only passed by a run that finished every entry.
+    ///
+    /// `keepGenerations` is for timezone/profile-keyed files (activity, illness):
+    /// the other generations are carried forward and a key change demotes the
+    /// file's current one into them. Timezone-free files never switch back, so
+    /// they don't pay for rereading and rewriting a generation nothing can reuse.
+    static func save<E: Codable>(_ file: String, globalKey: String, entries: [String: E], digest: String? = nil,
+                                 keepGenerations: Bool = false) {
         queue.async {
+            var payload = ModelCacheFile(version: version, globalKey: globalKey, entries: entries, digest: digest)
+            if keepGenerations,
+               let data = try? Data(contentsOf: url(file)),
+               let old = try? JSONDecoder().decode(ModelCacheFile<E>.self, from: data),
+               old.version == version {
+                var previous = old.previous ?? []
+                if old.globalKey != globalKey {
+                    previous.insert(ModelCacheGeneration(globalKey: old.globalKey, entries: old.entries,
+                                                         digest: old.digest), at: 0)
+                }
+                previous = Array(previous.filter { $0.globalKey != globalKey }.prefix(previousGenerations))
+                payload.previous = previous.isEmpty ? nil : previous
+            }
             guard let data = try? JSONEncoder().encode(payload) else { return }
             try? data.write(to: url(file), options: .atomic)
         }
@@ -76,21 +178,32 @@ enum ModelCacheStore {
 
     static func clearAll() {
         queue.sync {
+            try? FileManager.default.removeItem(at: url(cvaFile))
+            try? FileManager.default.removeItem(at: url(illnessFile))
             try? FileManager.default.removeItem(at: url(activityFile))
             try? FileManager.default.removeItem(at: url(stagingFile))
         }
     }
 
     /// Everything that invalidates every cached unit at once: model demographics,
-    /// day bucketing, which DB is being read, and the app build (a shipped model
-    /// or port change must not serve results from the old code).
-    static func globalKey(profile: Profile?) -> String {
+    /// day bucketing, and which store is being read (the bundled seed vs the synced
+    /// store). Deliberately NOT the DB's absolute path (it contains the install
+    /// container id, so every reinstall/dev build used to recompute all history)
+    /// nor the build number: a shipped model or port change bumps `version` instead.
+    ///
+    /// `timezone: false` is for models whose inputs and outputs are absolute times
+    /// (sleep staging, CVA): the timezone cannot change their result, and keying on it
+    /// recomputed all of them after every trip.
+    static func globalKey(profile: Profile?, timezone: Bool = true) -> String {
         let material = "v\(version)|\(profile?.sex ?? "")|\(profile?.age ?? -1)"
             + "|\(profile?.height_m ?? -1)|\(profile?.weight_kg ?? -1)|\(profile?.ring_size ?? -1)"
-            + "|\(TimeZone.current.identifier)"
-            + "|\(DB.readPath())"
-            + "|\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "")"
+            + (timezone ? "|\(TimeZone.current.identifier)" : "")
+            + "|\(storeKind())"
         return SHA256.hash(data: Data(material.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func storeKind() -> String {
+        DB.readPath() == DB.url.path ? "store" : "seed"
     }
 }
 #endif

@@ -2,10 +2,12 @@ package md.thomas.openoura.data
 
 import android.database.sqlite.SQLiteDatabase
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlin.math.abs
+import kotlin.math.max
 import kotlin.math.min
 
 /**
@@ -35,11 +37,22 @@ object EventStore {
         fun num(key: String): Double? = json?.get(key)?.jsonPrimitive?.doubleOrNull
 
         fun long(key: String): Long? = json?.get(key)?.jsonPrimitive?.longOrNull
+
+        fun string(key: String): String? = json?.get(key)?.jsonPrimitive?.contentOrNull
     }
 
-    private const val SQL =
-        "SELECT ring_timestamp, tag, decoded_json, captured_unix, body FROM events " +
-            "WHERE decoded_json IS NOT NULL ORDER BY captured_unix, id"
+    private fun clockRelation(db: SQLiteDatabase): String {
+        return try {
+            db.rawQuery(
+                "SELECT 1 FROM sqlite_master WHERE type='view' AND name='events_with_anchors'",
+                null,
+            ).use { c ->
+                if (c.moveToFirst()) "events_with_anchors" else "events"
+            }
+        } catch (_: Exception) {
+            "events"
+        }
+    }
 
     /**
      * All events with decoded JSON, ordered by sync order. Throws on any failure —
@@ -54,8 +67,11 @@ object EventStore {
             throw ReadException("couldn't open the ring database: ${e.message}", e)
         }
         try {
+            val relation = clockRelation(db)
+            val sql = "SELECT ring_timestamp, tag, decoded_json, captured_unix, body FROM $relation " +
+                "WHERE decoded_json IS NOT NULL OR (tag = 65 AND LENGTH(body) >= 14) ORDER BY captured_unix, id"
             val events = ArrayList<Ev>()
-            db.rawQuery(SQL, null).use { c ->
+            db.rawQuery(sql, null).use { c ->
                 while (c.moveToNext()) {
                     val tag = c.getInt(1)
                     val body = if (c.isNull(4)) null else c.getBlob(4)
@@ -92,6 +108,8 @@ object EventStore {
         var captureMax: Long,
         var fallbackAnchorUnix: Long,
         val anchors: MutableList<Anchor>,
+        val ringAnchors: MutableList<Anchor> = ArrayList(),
+        val boots: MutableList<Long> = ArrayList(),
     )
 
     data class Anchor(val ds: Long, val unix: Long)
@@ -128,13 +146,33 @@ object EventStore {
                     last.minDs = min(last.minDs, event.ds)
                     last.captureMin = min(last.captureMin, event.cu)
                     last.captureMax = maxOf(last.captureMax, event.cu)
-                    if (event.tag == 0x42) {
-                        event.long("unix_time")?.let { last.anchors.add(Anchor(event.ds, it)) }
+                    if (event.tag == 0x42 || event.tag == 0x85) {
+                        event.long("unix_time")?.let { unix ->
+                            val a = Anchor(event.ds, unix)
+                            last.anchors.add(a)
+                            if (event.string("source") != "phone") {
+                                last.ringAnchors.add(a)
+                            }
+                        }
+                    }
+                    if (event.tag == 0x41) {
+                        last.boots.add(event.ds)
                     }
                 } else {
                     val anchors = ArrayList<Anchor>()
-                    if (event.tag == 0x42) {
-                        event.long("unix_time")?.let { anchors.add(Anchor(event.ds, it)) }
+                    val ringAnchors = ArrayList<Anchor>()
+                    val boots = ArrayList<Long>()
+                    if (event.tag == 0x42 || event.tag == 0x85) {
+                        event.long("unix_time")?.let { unix ->
+                            val a = Anchor(event.ds, unix)
+                            anchors.add(a)
+                            if (event.string("source") != "phone") {
+                                ringAnchors.add(a)
+                            }
+                        }
+                    }
+                    if (event.tag == 0x41) {
+                        boots.add(event.ds)
                     }
                     built.add(
                         Epoch(
@@ -144,9 +182,15 @@ object EventStore {
                             captureMax = event.cu,
                             fallbackAnchorUnix = event.cu,
                             anchors = anchors,
+                            ringAnchors = ringAnchors,
+                            boots = boots,
                         )
                     )
                 }
+            }
+            for (ep in built) {
+                ep.anchors.sortBy { it.ds }
+                ep.ringAnchors.sortBy { it.ds }
             }
             epochs = built
             anchorOffsetsDs = built
@@ -154,6 +198,36 @@ object EventStore {
                 .map { it.unix * 10 - it.ds }
                 .sorted()
                 .toLongArray()
+        }
+
+        private fun activeAnchors(epoch: Epoch, ds: Long): List<Anchor> {
+            if (epoch.ringAnchors.isEmpty()) return epoch.anchors
+            val bootBefore = epoch.boots.filter { it <= ds }.maxOrNull()
+            val bootAfter = epoch.boots.filter { it > ds }.minOrNull()
+            val ringInSameSegment = epoch.ringAnchors.any { a ->
+                (bootBefore == null || a.ds >= bootBefore) && (bootAfter == null || a.ds < bootAfter)
+            }
+            return if (ringInSameSegment) epoch.ringAnchors else epoch.anchors
+        }
+
+        private fun interpolateIfConsistent(anchors: List<Anchor>, ds: Long, fallback: Double): Double {
+            var low = 0
+            var high = anchors.size
+            while (low < high) {
+                val mid = (low + high) / 2
+                if (anchors[mid].ds < ds) low = mid + 1 else high = mid
+            }
+            if (low == 0 || low >= anchors.size) return fallback
+            val next = anchors[low]
+            val prev = anchors[low - 1]
+            if (next.ds == ds) return next.unix.toDouble()
+            if (next.ds <= prev.ds) return fallback
+            val wall = (next.unix - prev.unix).toDouble()
+            val counter = (next.ds - prev.ds) / 10.0
+            val tolerance = max(ANCHOR_AGREEMENT_SECONDS, counter * ANCHOR_AGREEMENT_FRACTION)
+            if (wall < counter - tolerance || wall > counter + tolerance) return fallback
+            val frac = (ds - prev.ds).toDouble() / (next.ds - prev.ds).toDouble()
+            return prev.unix.toDouble() + frac * (next.unix - prev.unix).toDouble()
         }
 
         /**
@@ -170,8 +244,10 @@ object EventStore {
                 candidates.minByOrNull { it.maxDs - it.minDs } ?: epochs.last()
             }
 
-            epoch.anchors.minByOrNull { abs(it.ds - ds) }?.let { anchor ->
-                val predicted = anchor.unix.toDouble() + (ds - anchor.ds) / 10.0
+            val active = activeAnchors(epoch, ds)
+            active.minByOrNull { abs(it.ds - ds) }?.let { anchor ->
+                val nearest = anchor.unix.toDouble() + (ds - anchor.ds) / 10.0
+                val predicted = interpolateIfConsistent(active, ds, nearest)
                 if (capturedUnix == null ||
                     predicted <= (capturedUnix + FUTURE_SLACK_SECONDS).toDouble()
                 ) {
@@ -220,6 +296,8 @@ object EventStore {
         companion object {
             private const val EPOCH_RESET_SLACK_DS = 6L * 3600 * 10
             private const val FUTURE_SLACK_SECONDS = 6L * 3600
+            private const val ANCHOR_AGREEMENT_SECONDS = 30.0 * 60.0
+            private const val ANCHOR_AGREEMENT_FRACTION = 0.02
         }
     }
 }
