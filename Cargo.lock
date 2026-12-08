@@ -2304,7 +2304,7 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
- "windows",
+ "windows 0.61.3",
 ]
 
 [[package]]
