@@ -189,15 +189,15 @@ fn raw_events(db_path: &str, name_filter: &str, limit: u32) -> Result<serde_json
 /// (`0x42` time_sync, `0x85` RTC beacon) — the only bodies `RingClock` parses —
 /// plus raw `0x41` (`ring_start`, 14 bytes) rows whose `decoded_json` is NULL.
 fn clock_rows(conn: &rusqlite::Connection) -> Result<Vec<(i64, u8, String, i64)>, String> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT ring_timestamp, tag, \
-                    CASE WHEN tag IN (66, 133) THEN COALESCE(decoded_json, '') ELSE '' END, captured_unix \
-             FROM events \
-             WHERE decoded_json IS NOT NULL OR (tag = 65 AND LENGTH(body) >= 14) \
-             ORDER BY captured_unix, id",
-        )
-        .map_err(|e| e.to_string())?;
+    let relation = oura_store::storage::clock_events_relation(conn);
+    let sql = format!(
+        "SELECT ring_timestamp, tag, \
+                CASE WHEN tag IN (66, 133) THEN COALESCE(decoded_json, '') ELSE '' END, captured_unix \
+         FROM {relation} \
+         WHERE decoded_json IS NOT NULL OR (tag = 65 AND LENGTH(body) >= 14) \
+         ORDER BY captured_unix, id"
+    );
+    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map([], |r| {
             Ok((
@@ -274,7 +274,6 @@ use std::sync::{Arc, Mutex};
 
 use oura_link::transport::Transport;
 use oura_link::OuraClient;
-use oura_protocol::events::RingEvent;
 use oura_store::storage::Store;
 use tokio::sync::{broadcast, watch};
 
@@ -832,11 +831,12 @@ impl RingSession {
                 .await?;
             }
         }
-        // Second, ring-independent anchor: the newest drained ring timestamp is at
-        // most minutes old, so pairing it with the phone clock dates this boot even
-        // when the firmware never emits time_sync/rtc_beacon events.
-        if let Some(anchor) = phone_anchor_event(outcome.events_synced, outcome.next_cursor, now_unix()) {
-            if let Err(error) = store.lock().unwrap().insert_event(&serial, &anchor) {
+        // Second, ring-independent fallback anchor in `phone_anchors`: the newest
+        // drained ring timestamp paired with the phone clock dates this boot when
+        // the firmware never emits time_sync/rtc_beacon events (without polluting
+        // the ring's `events` table).
+        if let Some((ring_ds, unix)) = phone_anchor_coords(outcome.events_synced, outcome.next_cursor, now_unix()) {
+            if let Err(error) = store.lock().unwrap().insert_phone_anchor(&serial, ring_ds, unix) {
                 progress.on_progress(format!("phone anchor not saved: {error}"), 0, 0);
             }
         }
@@ -856,24 +856,14 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
-/// A synthetic `time_sync` (0x42) row pairing the newest drained ring timestamp
-/// with the phone clock. Only meaningful when this sync actually observed new ring
-/// time; the body keeps the standard 4-byte unix prefix (so `redecode` still yields
-/// `unix_time`) followed by a "phone" marker, and `decoded.source` says so.
-fn phone_anchor_event(events_synced: u32, next_cursor: u32, now: u64) -> Option<RingEvent> {
+/// Pair the newest drained ring timestamp with the phone clock for `phone_anchors`.
+/// Only meaningful when this sync actually observed new ring time.
+fn phone_anchor_coords(events_synced: u32, next_cursor: u32, now: u64) -> Option<(u32, u32)> {
     if events_synced == 0 || next_cursor == 0 || now == 0 {
         return None;
     }
     let unix = u32::try_from(now).ok()?;
-    let mut body = unix.to_le_bytes().to_vec();
-    body.extend_from_slice(b"phone");
-    Some(RingEvent {
-        tag: 0x42,
-        name: oura_protocol::events::event_name(0x42),
-        timestamp: next_cursor - 1,
-        body,
-        decoded: Some(json!({ "unix_time": unix, "source": "phone" })),
-    })
+    Some((next_cursor - 1, unix))
 }
 
 /// A fresh 16-byte auth key from the system CSPRNG (`SecRandomCopyBytes` on Apple).
@@ -950,24 +940,20 @@ mod tests {
 
     #[test]
     fn phone_anchor_requires_new_ring_time() {
-        assert!(phone_anchor_event(0, 500, 1_789_056_420).is_none());
-        assert!(phone_anchor_event(3, 0, 1_789_056_420).is_none());
-        let anchor = phone_anchor_event(3, 705_001, 1_789_056_420).unwrap();
-        assert_eq!(anchor.tag, 0x42);
-        assert_eq!(anchor.timestamp, 705_000);
-        assert_eq!(anchor.decoded.as_ref().unwrap()["source"], "phone");
+        assert!(phone_anchor_coords(0, 500, 1_789_056_420).is_none());
+        assert!(phone_anchor_coords(3, 0, 1_789_056_420).is_none());
         assert_eq!(
-            oura_protocol::events::decode_event_body(0x42, &anchor.body).unwrap()["unix_time"],
-            1_789_056_420u32
+            phone_anchor_coords(3, 705_001, 1_789_056_420),
+            Some((705_000, 1_789_056_420))
         );
     }
 
     #[test]
     fn phone_anchor_round_trips_through_the_store() {
         let store = Store::open_in_memory().unwrap();
-        let anchor = phone_anchor_event(1, 705_001, 1_789_056_420).unwrap();
-        assert!(store.insert_event("ring", &anchor).unwrap());
-        assert!(!store.insert_event("ring", &anchor).unwrap());
+        let (ring_ds, unix) = phone_anchor_coords(1, 705_001, 1_789_056_420).unwrap();
+        assert!(store.insert_phone_anchor("ring", ring_ds, unix).unwrap());
+        assert!(!store.insert_phone_anchor("ring", ring_ds, unix).unwrap());
         let events = store.decoded_events().unwrap();
         assert_eq!(events.len(), 1);
         let (ds, tag, json, _) = &events[0];
@@ -982,8 +968,8 @@ mod tests {
         let src = dir.join("oura.db");
         let out = dir.join("export.db");
         let store = Store::open(&src).unwrap();
-        let anchor = phone_anchor_event(1, 705_001, 1_789_056_420).unwrap();
-        store.insert_event("ring", &anchor).unwrap();
+        let (ring_ds, unix) = phone_anchor_coords(1, 705_001, 1_789_056_420).unwrap();
+        store.insert_phone_anchor("ring", ring_ds, unix).unwrap();
         // Keep the writer open so the committed event is still in the WAL.
         assert!(src.with_extension("db-wal").exists());
         std::fs::write(&out, b"stale").unwrap();

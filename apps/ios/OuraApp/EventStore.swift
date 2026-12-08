@@ -47,6 +47,15 @@ enum EventStore {
         var isEmpty: Bool { makeIterator().next() == nil }
 
         /// Cheap identity of the store's contents for cache early-exits: row count and
+        /// Relation holding ring events plus `phone_anchors` when the schema has the view.
+        private static func clockRelation(_ db: OpaquePointer?) -> String {
+            var stmt: OpaquePointer?
+            let q = "SELECT 1 FROM sqlite_master WHERE type='view' AND name='events_with_anchors'"
+            guard sqlite3_prepare_v2(db, q, -1, &stmt, nil) == SQLITE_OK else { return "events" }
+            defer { sqlite3_finalize(stmt) }
+            return sqlite3_step(stmt) == SQLITE_ROW ? "events_with_anchors" : "events"
+        }
+
         /// last id of decoded events, plus the same for clock anchors and `ring_start`
         /// reboots (a new anchor or newly decoded reboot can re-date old rows, so it
         /// must invalidate day-bucketed caches too).
@@ -56,14 +65,23 @@ enum EventStore {
             defer { sqlite3_close(db) }
             sqlite3_busy_timeout(db, 5000)
             var statement: OpaquePointer?
-            let sql = "SELECT COUNT(*), IFNULL(MAX(id),0), SUM(tag IN (66,133)), IFNULL(MAX(CASE WHEN tag IN (66,133) THEN id END),0), SUM(tag = 65), IFNULL(MAX(CASE WHEN tag = 65 THEN id END),0) FROM events WHERE decoded_json IS NOT NULL OR (tag = 65 AND LENGTH(body) >= 14)"
+            let rel = Self.clockRelation(db)
+            let sql = "SELECT COUNT(*), IFNULL(MAX(id),0), SUM(tag IN (66,133)), IFNULL(MAX(CASE WHEN tag IN (66,133) THEN id END),0), SUM(tag = 65), IFNULL(MAX(CASE WHEN tag = 65 THEN id END),0) FROM \(rel) WHERE decoded_json IS NOT NULL OR (tag = 65 AND LENGTH(body) >= 14)"
             guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return nil }
             defer { sqlite3_finalize(statement) }
             guard sqlite3_step(statement) == SQLITE_ROW else { return nil }
             return (0..<6).map { String(sqlite3_column_int64(statement, Int32($0))) }.joined(separator: ":")
         }
         var last: Ev? {
-            restricted("id=(SELECT id FROM events WHERE decoded_json IS NOT NULL OR (tag = 65 AND LENGTH(body) >= 14) ORDER BY captured_unix DESC,id DESC LIMIT 1)").makeIterator().next()
+            var db: OpaquePointer?
+            let rel: String
+            if sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK {
+                rel = Self.clockRelation(db)
+            } else {
+                rel = "events"
+            }
+            sqlite3_close(db)
+            return restricted("id=(SELECT id FROM \(rel) WHERE decoded_json IS NOT NULL OR (tag = 65 AND LENGTH(body) >= 14) ORDER BY captured_unix DESC,id DESC LIMIT 1)").makeIterator().next()
         }
         func makeIterator() -> Iterator { Iterator(self) }
         final class Iterator: IteratorProtocol {
@@ -77,9 +95,10 @@ enum EventStore {
                     source.fail(ReadError.open(message())); finished = true; return
                 }
                 sqlite3_busy_timeout(db, 5000)
+                let rel = Events.clockRelation(db)
                 let json = source.metadata ? "CASE WHEN tag IN (66,133) THEN COALESCE(decoded_json, '{}') ELSE '{}' END" : "COALESCE(decoded_json, '{}')"
                 let body = source.metadata ? "NULL" : "CASE WHEN tag IN (114,117,126,127) THEN body ELSE NULL END"
-                let sql = "SELECT ring_timestamp,tag,\(json),captured_unix,\(body) FROM events WHERE (decoded_json IS NOT NULL OR (tag = 65 AND LENGTH(body) >= 14)) AND (\(source.predicate)) ORDER BY captured_unix,id"
+                let sql = "SELECT ring_timestamp,tag,\(json),captured_unix,\(body) FROM \(rel) WHERE (decoded_json IS NOT NULL OR (tag = 65 AND LENGTH(body) >= 14)) AND (\(source.predicate)) ORDER BY captured_unix,id"
                 guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
                     source.fail(ReadError.prepare(message())); finished = true; return
                 }
@@ -137,6 +156,7 @@ enum EventStore {
         var captureMax: Int64
         var fallbackAnchorUnix: Int64
         var anchors: [(ds: Int64, unix: Int64)]
+        var ringAnchors: [(ds: Int64, unix: Int64)] = []
         // `ring_start` ds values: where a stalled (brownout) counter lost its time.
         var boots: [Int64] = []
     }
@@ -179,21 +199,32 @@ enum EventStore {
                     if (event.tag == 0x42 || event.tag == 0x85),
                        let unix = (event.json["unix_time"] as? NSNumber)?.int64Value {
                         epoch.anchors.append((event.ds, unix))
+                        if (event.json["source"] as? String) != "phone" {
+                            epoch.ringAnchors.append((event.ds, unix))
+                        }
                     }
                     built[built.count - 1] = epoch
                 } else {
                     var anchors: [(Int64, Int64)] = []
+                    var ringAnchors: [(Int64, Int64)] = []
                     if (event.tag == 0x42 || event.tag == 0x85),
                        let unix = (event.json["unix_time"] as? NSNumber)?.int64Value {
                         anchors.append((event.ds, unix))
+                        if (event.json["source"] as? String) != "phone" {
+                            ringAnchors.append((event.ds, unix))
+                        }
                     }
                     built.append(Epoch(minDs: event.ds, maxDs: event.ds,
                                        captureMin: event.cu, captureMax: event.cu,
-                                       fallbackAnchorUnix: event.cu, anchors: anchors))
+                                       fallbackAnchorUnix: event.cu, anchors: anchors,
+                                       ringAnchors: ringAnchors))
                 }
                 if event.tag == 0x41 { built[built.count - 1].boots.append(event.ds) }
             }
-            for index in built.indices { built[index].anchors.sort { $0.ds < $1.ds } }
+            for index in built.indices {
+                built[index].anchors.sort { $0.ds < $1.ds }
+                built[index].ringAnchors.sort { $0.ds < $1.ds }
+            }
             epochs = built
             anchorOffsetsDs = built.enumerated()
                 .flatMap { index, epoch in epoch.anchors.map { ($0.unix * 10 - $0.ds, index) } }
@@ -236,6 +267,30 @@ enum EventStore {
             return .consistent
         }
 
+        private static func activeAnchors(_ epoch: Epoch, _ ds: Int64) -> [(ds: Int64, unix: Int64)] {
+            if epoch.ringAnchors.isEmpty { return epoch.anchors }
+            let bootBefore = epoch.boots.filter { $0 <= ds }.max()
+            let bootAfter = epoch.boots.filter { $0 > ds }.min()
+            let ringInSameSegment = epoch.ringAnchors.contains { a in
+                (bootBefore == nil || a.ds >= bootBefore!) && (bootAfter == nil || a.ds < bootAfter!)
+            }
+            return ringInSameSegment ? epoch.ringAnchors : epoch.anchors
+        }
+
+        private static func interpolateConsistent(_ anchors: [(ds: Int64, unix: Int64)], _ ds: Int64, fallback: Double) -> Double {
+            var low = 0, high = anchors.count
+            while low < high {
+                let middle = (low + high) / 2
+                if anchors[middle].ds < ds { low = middle + 1 } else { high = middle }
+            }
+            guard low < anchors.count, low > 0 else { return fallback }
+            let next = anchors[low], prev = anchors[low - 1]
+            if next.ds == ds { return Double(next.unix) }
+            guard next.ds > prev.ds else { return fallback }
+            let frac = Double(ds - prev.ds) / Double(next.ds - prev.ds)
+            return Double(prev.unix) + frac * Double(next.unix - prev.unix)
+        }
+
         func resolve(_ ds: Int64, capturedUnix: Int64? = nil) -> (unix: Double, source: Source) {
             let candidates = epochs.filter {
                 ds >= $0.minDs - Self.epochResetSlackDs
@@ -251,18 +306,20 @@ enum EventStore {
                 epoch = candidates.min { ($0.maxDs - $0.minDs) < ($1.maxDs - $1.minDs) }
                     ?? epochs[epochs.count - 1]
             }
-            if let anchor = epoch.anchors.min(by: { abs($0.ds - ds) < abs($1.ds - ds) }) {
-                let predicted = Double(anchor.unix) + Double(ds - anchor.ds) / 10.0
-                switch Self.bracket(epoch.anchors, ds) {
+            let active = Self.activeAnchors(epoch, ds)
+            if let anchor = active.min(by: { abs($0.ds - ds) < abs($1.ds - ds) }) {
+                let nearestPredicted = Double(anchor.unix) + Double(ds - anchor.ds) / 10.0
+                let predicted: Double
+                switch Self.bracket(active, ds) {
                 case .erratic:
-                    return (predicted, .undated)
+                    return (nearestPredicted, .undated)
                 case .stalled(let before, let after):
                     let late = Double(after.unix) - Double(after.ds - ds) / 10.0
                     let early = Double(before.unix) + Double(ds - before.ds) / 10.0
                     // A ring_start between the anchors marks the stall exactly.
                     let boots = epoch.boots.filter { $0 > before.ds && $0 <= after.ds }
                     if let first = boots.min(), let last = boots.max(), ds >= first && ds < last {
-                        return (predicted, .undated)
+                        return (nearestPredicted, .undated)
                     }
                     if let boot = boots.max() {
                         return (ds >= boot ? late : early, .anchor)
@@ -270,7 +327,7 @@ enum EventStore {
                     let plausible = capturedUnix.map { late <= Double($0 + Self.futureSlackSeconds) } ?? true
                     return (plausible ? late : early, .anchor)
                 case .consistent:
-                    break
+                    predicted = Self.interpolateConsistent(active, ds, fallback: nearestPredicted)
                 }
                 if capturedUnix == nil
                     || predicted <= Double(capturedUnix! + Self.futureSlackSeconds) {

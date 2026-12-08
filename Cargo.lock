@@ -1272,7 +1272,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 [[package]]
 name = "oura-analysis"
 version = "0.1.0"
-source = "git+https://github.com/Th0rgal/open_oura?rev=4f7957d3304c4084f0e1e703f3d84606bf10b781#4f7957d3304c4084f0e1e703f3d84606bf10b781"
+source = "git+https://github.com/Th0rgal/open_oura?rev=ef5d6c3ac1b22e320a096dcfe4480fc10907ef6f#ef5d6c3ac1b22e320a096dcfe4480fc10907ef6f"
 dependencies = [
  "oura-protocol",
  "serde",
@@ -1343,23 +1343,25 @@ dependencies = [
 [[package]]
 name = "oura-link"
 version = "0.1.0"
-source = "git+https://github.com/Th0rgal/open_oura?rev=4f7957d3304c4084f0e1e703f3d84606bf10b781#4f7957d3304c4084f0e1e703f3d84606bf10b781"
+source = "git+https://github.com/Th0rgal/open_oura?rev=ef5d6c3ac1b22e320a096dcfe4480fc10907ef6f#ef5d6c3ac1b22e320a096dcfe4480fc10907ef6f"
 dependencies = [
  "async-trait",
  "btleplug",
  "futures",
  "hex",
+ "libc",
  "oura-protocol",
  "thiserror 1.0.69",
  "tokio",
  "tracing",
  "uuid",
+ "windows",
 ]
 
 [[package]]
 name = "oura-protocol"
 version = "0.1.0"
-source = "git+https://github.com/Th0rgal/open_oura?rev=4f7957d3304c4084f0e1e703f3d84606bf10b781#4f7957d3304c4084f0e1e703f3d84606bf10b781"
+source = "git+https://github.com/Th0rgal/open_oura?rev=ef5d6c3ac1b22e320a096dcfe4480fc10907ef6f#ef5d6c3ac1b22e320a096dcfe4480fc10907ef6f"
 dependencies = [
  "aes",
  "hex",
@@ -1371,6 +1373,7 @@ dependencies = [
 [[package]]
 name = "oura-store"
 version = "0.1.0"
+source = "git+https://github.com/Th0rgal/open_oura?rev=ef5d6c3ac1b22e320a096dcfe4480fc10907ef6f#ef5d6c3ac1b22e320a096dcfe4480fc10907ef6f"
 dependencies = [
  "oura-protocol",
  "rusqlite",
