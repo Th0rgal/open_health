@@ -19,7 +19,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from epoch_time import build_epochs, is_dated, make_unix_s
+from epoch_time import build_epochs, clock_events_relation, is_dated, make_unix_s
 from respiratory_rate import respiratory_rate
 
 REPO = Path(__file__).resolve().parent.parent
@@ -57,8 +57,9 @@ def civil(days):
 
 def load(db):
     con = sqlite3.connect(str(db))
+    rel = clock_events_relation(con)
     rows = con.execute(
-        "SELECT ring_timestamp, tag, decoded_json, captured_unix FROM events "
+        f"SELECT ring_timestamp, tag, decoded_json, captured_unix FROM {rel} "
         "WHERE decoded_json IS NOT NULL ORDER BY captured_unix, id"
     ).fetchall()
     con.close()

@@ -22,14 +22,14 @@ import sys
 from pathlib import Path
 
 from _common import resolve_db, resolve_models_dir
-from epoch_time import build_epochs, is_dated, make_unix_s
+from epoch_time import build_epochs, clock_events_relation, is_dated, make_unix_s
 from nssa_inputs import TAG_BEDTIME, collect_nssa_inputs
 from ibi_correction import correct_ibis
 
 REPO = Path(__file__).resolve().parent.parent
 TZ = 1.0
 STAGE = {1: "DEEP", 2: "LIGHT", 3: "REM", 4: "WAKE"}
-CACHE_VERSION = "nssa-2.6.0-r1"
+CACHE_VERSION = "nssa-2.6.0-r2"
 EPOCH_MS = 30000
 
 JSON = "--json" in sys.argv
@@ -58,7 +58,8 @@ def read_profile(db):
 
 
 con = sqlite3.connect(str(DB))
-rows = con.execute("SELECT ring_timestamp, tag, COALESCE(decoded_json, '{}'), captured_unix, body FROM events "
+_rel = clock_events_relation(con)
+rows = con.execute(f"SELECT ring_timestamp, tag, COALESCE(decoded_json, '{{}}'), captured_unix, body FROM {_rel} "
                    "WHERE decoded_json IS NOT NULL OR (tag = 65 AND LENGTH(body) >= 14) "
                    "ORDER BY captured_unix, id").fetchall()
 _epochs = build_epochs([r[:4] for r in rows])
@@ -140,8 +141,8 @@ def stage_bedtime(b_start, b_end, cu, demo):
     inputs = collect_nssa_inputs(decoded_rows(), b_start, b_end, cu, ms, correct_ibis)
     key = hashlib.sha256(json.dumps([CACHE_VERSION, demo, inputs], sort_keys=True).encode()).hexdigest()
     hit = cache()["nights"].get(key)
-    if hit is not None:
-        return (hit["t"], hit["s"]) if hit else None
+    if hit:  # truthy check: failures are cached as {}, which must not short-circuit
+        return (hit["t"], hit["s"])
     try:
         ts, codes = stager().stage(inputs, demo)
     except (ValueError, RuntimeError):

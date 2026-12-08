@@ -10,7 +10,8 @@ struct Epoch {
     capture_min: i64,
     capture_max: i64,
     fallback_anchor_unix: i64,
-    anchors: Vec<(i64, i64)>, // (ring ds, UTC unix seconds)
+    anchors: Vec<(i64, i64)>,      // all anchors (ring + phone fallback)
+    ring_anchors: Vec<(i64, i64)>, // exact ring anchors (`time_sync` / `rtc_beacon`) only
     anchor_sources: Vec<&'static str>,
     // `ring_start` ds values: a brownout reboot keeps counting, so this is where a
     // stalled counter lost its time.
@@ -195,6 +196,7 @@ impl RingClock {
                     capture_max: *captured,
                     fallback_anchor_unix: *captured,
                     anchors: Vec::new(),
+                    ring_anchors: Vec::new(),
                     anchor_sources: Vec::new(),
                     boots: Vec::new(),
                 }),
@@ -206,14 +208,19 @@ impl RingClock {
                 if let Ok(value) = serde_json::from_str::<Value>(json) {
                     if let Some(unix) = value["unix_time"].as_i64() {
                         let e = epochs.last_mut().unwrap();
+                        let src = anchor_source(*tag, &value);
                         e.anchors.push((*ds, unix));
-                        e.anchor_sources.push(anchor_source(*tag, &value));
+                        if src != "phone" {
+                            e.ring_anchors.push((*ds, unix));
+                        }
+                        e.anchor_sources.push(src);
                     }
                 }
             }
         }
         for epoch in &mut epochs {
             epoch.anchors.sort_unstable();
+            epoch.ring_anchors.sort_unstable();
         }
         let mut anchor_offsets_ds = epochs
             .iter()
@@ -244,21 +251,60 @@ impl RingClock {
         last.anchors.is_empty() && std::ptr::eq(self.epoch_for(ds, captured_unix), last)
     }
 
+    /// Choose the anchor set to date `ds` within `epoch`: prefer exact ring anchors
+    /// (`time_sync` / `rtc_beacon`) over approximate `"phone"` fallback anchors, unless
+    /// a `ring_start` reboot separates `ds` from every ring anchor while a phone anchor
+    /// sits on `ds`'s side of that reboot.
+    fn active_anchors(epoch: &Epoch, ds: i64) -> &[(i64, i64)] {
+        if epoch.ring_anchors.is_empty() {
+            return &epoch.anchors;
+        }
+        let boot_before = epoch.boots.iter().copied().filter(|&b| b <= ds).max();
+        let boot_after = epoch.boots.iter().copied().filter(|&b| b > ds).min();
+        let ring_in_same_segment = epoch.ring_anchors.iter().any(|&(a, _)| {
+            boot_before.is_none_or(|b| a >= b) && boot_after.is_none_or(|b| a < b)
+        });
+        if ring_in_same_segment {
+            &epoch.ring_anchors
+        } else {
+            &epoch.anchors
+        }
+    }
+
+    /// Linearly interpolate between consistent bracketing anchors to cancel RTC
+    /// crystal drift; outside the anchored range, extrapolate from the nearest
+    /// anchor at nominal 10 ds/s.
+    fn interpolate_consistent(anchors: &[(i64, i64)], ds: i64, fallback_predicted: f64) -> f64 {
+        let idx = anchors.partition_point(|(a, _)| *a < ds);
+        let (Some(&next), Some(prev)) = (anchors.get(idx), idx.checked_sub(1).map(|i| anchors[i]))
+        else {
+            return fallback_predicted;
+        };
+        if next.0 == ds {
+            return next.1 as f64;
+        }
+        if next.0 <= prev.0 {
+            return fallback_predicted;
+        }
+        let frac = (ds - prev.0) as f64 / (next.0 - prev.0) as f64;
+        prev.1 as f64 + frac * (next.1 - prev.1) as f64
+    }
+
     pub(crate) fn resolve(&self, ds: i64, captured_unix: i64) -> Resolved {
         let epoch = self.epoch_for(ds, captured_unix);
+        let active = Self::active_anchors(epoch, ds);
         let mut had_in_epoch_anchor = false;
-        if let Some((anchor_ds, anchor_unix)) = epoch
-            .anchors
+        if let Some((anchor_ds, anchor_unix)) = active
             .iter()
             .min_by_key(|(a, _)| (*a as i128 - ds as i128).unsigned_abs())
         {
             had_in_epoch_anchor = true;
-            let predicted = *anchor_unix as f64 + (ds - *anchor_ds) as f64 / 10.0;
-            match Self::bracket(&epoch.anchors, ds) {
+            let nearest_predicted = *anchor_unix as f64 + (ds - *anchor_ds) as f64 / 10.0;
+            let predicted = match Self::bracket(active, ds) {
                 Bracket::Erratic => {
                     // Any prediction would scatter the data across fabricated days.
                     return Resolved {
-                        unix: predicted,
+                        unix: nearest_predicted,
                         source: ClockSource::Undated,
                         undated_reason: Some(UndatedReason::AcceleratedCounter),
                     };
@@ -283,7 +329,7 @@ impl RingClock {
                         .is_some_and(|(first, last)| ds >= first && ds < last)
                     {
                         return Resolved {
-                            unix: predicted,
+                            unix: nearest_predicted,
                             source: ClockSource::Undated,
                             undated_reason: Some(UndatedReason::AmbiguousRebootStall),
                         };
@@ -300,8 +346,8 @@ impl RingClock {
                         undated_reason: None,
                     };
                 }
-                Bracket::Consistent => {}
-            }
+                Bracket::Consistent => Self::interpolate_consistent(active, ds, nearest_predicted),
+            };
             if predicted <= captured_unix as f64 + FUTURE_SLACK_S {
                 return Resolved {
                     unix: predicted,
@@ -565,10 +611,14 @@ mod tests {
             clock.resolve(500_000, 1_783_000_000).source,
             ClockSource::Undated
         );
-        // Inside the healthy pocket the nearest anchor dates the event as usual.
+        // Inside the healthy pocket, linear interpolation between the two consistent
+        // anchors cancels minor RTC drift / rounding.
         let inside = clock.resolve(1_100_000, 1_783_000_000);
         assert_eq!(inside.source, ClockSource::Anchor);
-        assert!((inside.unix - (1_782_953_397.0 - 3_300.0)).abs() < 0.01);
+        let expected_interp = 1_782_943_316.0
+            + ((1_100_000 - 1_032_193) as f64 / (1_133_000 - 1_032_193) as f64)
+                * (1_782_953_397 - 1_782_943_316) as f64;
+        assert!((inside.unix - expected_interp).abs() < 0.01);
         // Past the last anchor, extrapolation from that anchor still applies.
         assert_eq!(
             clock.resolve(1_200_000, 1_783_000_000).source,
@@ -714,6 +764,7 @@ mod tests {
                     capture_max: 1_700_000_199,
                     fallback_anchor_unix: 199,
                     anchors: vec![(5_000_000, 1_700_000_000)],
+                    ring_anchors: vec![(5_000_000, 1_700_000_000)],
                     anchor_sources: vec!["time_sync"],
                     boots: Vec::new(),
                 },
@@ -724,6 +775,7 @@ mod tests {
                     capture_max: 1_800_000_299,
                     fallback_anchor_unix: 299,
                     anchors: vec![(500_000, 1_800_000_000)],
+                    ring_anchors: vec![(500_000, 1_800_000_000)],
                     anchor_sources: vec!["time_sync"],
                     boots: Vec::new(),
                 },
@@ -923,5 +975,65 @@ mod tests {
         let unanchored = clock.resolve(1_800_100, jul7 + 7_200);
         assert_eq!(unanchored.undated_reason, Some(UndatedReason::MissingAnchor));
         assert!(clock.is_in_latest_unanchored_epoch(1_800_100, jul7 + 7_200));
+    }
+
+    #[test]
+    fn ring_time_sync_wins_over_closer_stale_phone_anchor() {
+        // Ring logged an exact time_sync at ds=100_000 (unix=1_790_000_000).
+        // Later a phone anchor paired a 45 s-stale last event (ds=105_000) with
+        // now=1_790_000_545 (45 s late). An event at ds=104_000 is closer in ds to
+        // the phone anchor, but must use the exact ring time_sync instead.
+        let clock = RingClock::from_events(&[
+            event(100_000, 0x42, r#"{"unix_time":1790000000}"#, 1_790_000_002),
+            event(104_000, 0x60, "{}", 1_790_000_545),
+            event(
+                105_000,
+                0x42,
+                r#"{"unix_time":1790000545,"source":"phone"}"#,
+                1_790_000_545,
+            ),
+        ]);
+        let r = clock.resolve(104_000, 1_790_000_545);
+        assert_eq!(r.source, ClockSource::Anchor);
+        assert!((r.unix - 1_790_000_400.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn consistent_ring_anchors_interpolate_linearly_across_night() {
+        // 8-hour night (28_800 s wall time), ring counter drifted +2 s (288_020 ds).
+        // Midpoint ds=244_010 should land at exactly +14_400 s, not jump by 2 s.
+        let t0 = 1_790_000_000_i64;
+        let t1 = t0 + 28_800;
+        let clock = RingClock::from_events(&[
+            event(100_000, 0x42, &format!(r#"{{"unix_time":{t0}}}"#), t0 + 1),
+            event(244_010, 0x60, "{}", t1 + 1),
+            event(388_020, 0x42, &format!(r#"{{"unix_time":{t1}}}"#), t1 + 1),
+        ]);
+        let mid = clock.resolve(244_010, t1 + 1);
+        assert_eq!(mid.source, ClockSource::Anchor);
+        assert!((mid.unix - (t0 as f64 + 14_400.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn phone_anchor_still_dates_segment_after_reboot_without_ring_anchor() {
+        // Ring anchor before a brownout ring_start; only a phone anchor after.
+        // Post-reboot events must fall back to the phone anchor rather than
+        // extrapolating across the brownout from the pre-reboot ring anchor.
+        let t0 = 1_790_000_000_i64;
+        let t1 = t0 + 100_000;
+        let clock = RingClock::from_events(&[
+            event(10_000, 0x42, &format!(r#"{{"unix_time":{t0}}}"#), t0 + 1),
+            event(20_000, 0x41, "{}", t1),
+            event(25_000, 0x60, "{}", t1),
+            event(
+                30_000,
+                0x42,
+                &format!(r#"{{"unix_time":{t1},"source":"phone"}}"#),
+                t1,
+            ),
+        ]);
+        let r = clock.resolve(25_000, t1);
+        assert_eq!(r.source, ClockSource::Anchor);
+        assert!((r.unix - (t1 as f64 - 500.0)).abs() < 0.01);
     }
 }

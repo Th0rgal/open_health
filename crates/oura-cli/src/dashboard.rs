@@ -9,8 +9,9 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
@@ -218,11 +219,9 @@ impl ModelRunner for PythonRunner {
             }),
             _ => (None, None, None, None),
         };
-        let needs_fallback = sleep_batch
-            .as_ref()
-            .and_then(|v| v.as_array())
-            .is_none_or(|a| a.is_empty() || a.iter().any(Value::is_null));
-        if needs_fallback && !sleep_ranges.is_empty() {
+        if sleep_batch_needs_fallback(sleep_batch.as_ref(), sleep_ranges.len())
+            && !sleep_ranges.is_empty()
+        {
             let signals = oura_summary::stage_nights_from_signals(db, sleep_ranges);
             sleep_batch = merge_sleep_fallback(sleep_batch, signals);
         }
@@ -235,36 +234,50 @@ impl ModelRunner for PythonRunner {
     }
 }
 
-/// Fill the Python sleep batch's missing per-night entries with the signal-derived
-/// fallback, index-aligned with `sleep_ranges`.
+/// Whether the Python sleep batch must be topped up from the signal estimator.
 ///
-/// `run_sleep_model.py --batch` stages each window to a dict or emits `null` for a
-/// window it can't stage (no torch/models, or NSSA inputs missing), still exiting 0.
-/// A `null` must still receive the signal estimate — otherwise the night keeps its
-/// physiology but shows no sleep at all. Only null slots are replaced, so nights
-/// Python staged are preserved; if Python produced nothing usable the whole signal
-/// array is taken instead.
+/// `run_sleep_model.py --batch` returns one entry per sleep range, in order: a staged
+/// dict, or `null` for a window it couldn't stage (no torch/models, or NSSA inputs
+/// missing), still exiting 0. A top-up is needed when the batch is missing, the wrong
+/// length (the per-range contract was broken), or carries any null night. Kept beside
+/// [`merge_sleep_fallback`] so the "when to fall back" and the "what to replace" stay
+/// in agreement — this predicate is the line whose all-or-nothing form was the bug.
+fn sleep_batch_needs_fallback(batch: Option<&Value>, range_count: usize) -> bool {
+    match batch.and_then(|v| v.as_array()) {
+        None => true,
+        Some(a) => a.len() != range_count || a.iter().any(Value::is_null),
+    }
+}
+
+/// Fill the Python sleep batch's missing per-night entries with the signal-derived
+/// fallback. `signals` is authoritative on night count and order (exactly one entry
+/// per sleep range), so the merged result has one entry per range: the Python staging
+/// where present, otherwise the signal estimate.
+///
+/// A Python `null` (window the model couldn't stage) is replaced by its signal
+/// estimate — otherwise the night keeps its physiology but shows no sleep at all.
+/// Nights Python staged are preserved. A Python entry with no signal counterpart
+/// (length mismatch — not expected from the current producer) is dropped, since
+/// without a range it cannot be mapped onto a night anyway; a missing Python entry is
+/// simply the signal estimate. If signals are unavailable, the Python batch is
+/// returned untouched.
 fn merge_sleep_fallback(python: Option<Value>, signals: Option<Value>) -> Option<Value> {
-    let Some(sig) = signals.as_ref().and_then(|v| v.as_array()) else {
+    let Some(Value::Array(sig)) = signals else {
         return python;
     };
-    match python.as_ref().and_then(|v| v.as_array()) {
-        Some(py) if !py.is_empty() => {
-            let merged = py
-                .iter()
-                .enumerate()
-                .map(|(i, e)| {
-                    if e.is_null() {
-                        sig.get(i).cloned().unwrap_or(Value::Null)
-                    } else {
-                        e.clone()
-                    }
-                })
-                .collect();
-            Some(Value::Array(merged))
-        }
-        _ => signals,
-    }
+    let py = match python {
+        Some(Value::Array(py)) => py,
+        _ => Vec::new(),
+    };
+    let merged = sig
+        .into_iter()
+        .enumerate()
+        .map(|(i, s)| match py.get(i) {
+            Some(p) if !p.is_null() => p.clone(),
+            _ => s,
+        })
+        .collect();
+    Some(Value::Array(merged))
 }
 
 /// `build_summary` for the web dashboard — runs the models via Python.
@@ -457,6 +470,61 @@ async fn json_resp(sock: &mut TcpStream, v: &Value) -> Result<()> {
     .await
 }
 
+/// Largest request (headers + body) the dashboard accepts.
+const MAX_REQUEST: usize = 1 << 20;
+const READ_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Read one HTTP request: keep reading until the header block ends, then until
+/// `Content-Length` body bytes have arrived. A browser `fetch` POST often sends the
+/// headers and the JSON body in separate TCP segments, so a single `read` can miss
+/// the body entirely (→ "EOF while parsing a value").
+async fn read_request(sock: &mut TcpStream) -> Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(8192);
+    let mut chunk = [0u8; 8192];
+    let mut want: Option<usize> = None; // total bytes = header end + Content-Length
+    loop {
+        if let Some(total) = want {
+            if buf.len() >= total {
+                buf.truncate(total);
+                return Ok(buf);
+            }
+        }
+        let n = tokio::time::timeout(READ_TIMEOUT, sock.read(&mut chunk))
+            .await
+            .map_err(|_| anyhow!("request read timed out"))??;
+        if n == 0 {
+            if let Some(total) = want {
+                if buf.len() < total {
+                    return Err(anyhow!("truncated request body"));
+                }
+            }
+            return Ok(buf);
+        }
+        let scan_from = buf.len().saturating_sub(3);
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.len() > MAX_REQUEST {
+            return Err(anyhow!("request too large"));
+        }
+        if want.is_none() {
+            if let Some(rel) = buf[scan_from..].windows(4).position(|w| w == b"\r\n\r\n") {
+                let pos = scan_from + rel;
+                let head = String::from_utf8_lossy(&buf[..pos]);
+                let len = header(&head, "content-length")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(0);
+                let total = pos
+                    .checked_add(4)
+                    .and_then(|h| h.checked_add(len))
+                    .ok_or_else(|| anyhow!("request too large"))?;
+                if total > MAX_REQUEST {
+                    return Err(anyhow!("request too large"));
+                }
+                want = Some(total);
+            }
+        }
+    }
+}
+
 async fn handle(
     mut sock: TcpStream,
     port: u16,
@@ -465,9 +533,8 @@ async fn handle(
     name: String,
     key_file: Option<PathBuf>,
 ) -> Result<()> {
-    let mut buf = [0u8; 8192];
-    let n = sock.read(&mut buf).await?;
-    let req = String::from_utf8_lossy(&buf[..n]);
+    let raw = read_request(&mut sock).await?;
+    let req = String::from_utf8_lossy(&raw);
     let method = req.split_whitespace().next().unwrap_or("GET");
     let target = req.split_whitespace().nth(1).unwrap_or("/");
     // route on the path only — a query string (e.g. cache-buster) must not 404 the API
@@ -853,14 +920,103 @@ async fn handle(
 /// Drain the ring by invoking our own binary's `sync` subcommand (reuses all the
 /// BLE + cursor logic). Returns the last stdout line on success.
 ///
-/// BLE scanning on macOS is flaky: the ring advertises only periodically (and not at
-/// all for a few seconds after a disconnect), so a single short scan often misses a
-/// ring that is right there. We use a longer scan window and retry the transient
-/// "no matching ring" miss a couple of times before giving up.
+// BLE scanning on macOS is flaky: the ring advertises only periodically (and not at
+// all for a few seconds after a disconnect), so a single short scan often misses a
+// ring that is right there. We use a longer scan window and retry the transient
+// "no matching ring" miss a couple of times before giving up.
+//
+// The child is bounded by `SYNC_ATTEMPT_TIMEOUT_SECS`: oura-link's scan loop makes
+// unbounded CoreBluetooth calls that can hang forever when the OS Bluetooth session
+// is wedged, so the child must never be trusted to exit on its own.
+
+/// Hard per-attempt bound for the `sync` child, in seconds. The child's own worst
+/// case is 40 s × 3 internal retries + 30 s GATT = 150 s, so 180 s gives healthy
+/// scans room to finish while still catching a wedged OS Bluetooth session.
+const SYNC_ATTEMPT_TIMEOUT_SECS: u64 = 180;
+/// How often to poll the sync child while waiting for it to exit.
+const SYNC_POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// Total sync attempts per run_sync call (ScanMiss path).
+const SYNC_MAX_ATTEMPTS: usize = 3;
+/// Consecutive wedged syncs after which we exit(75) (opt-in via OURA_DASH_SELF_RESTART)
+/// so the supervisor launchd restarts us with a fresh Bluetooth session.
+const WEDGED_RESTART_THRESHOLD: usize = 3;
+
+/// Consecutive wedged sync outcomes, used to trigger the opt-in self-restart.
+static CONSECUTIVE_WEDGED: AtomicUsize = AtomicUsize::new(0);
+
+/// Outcome of a single `sync` child attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyncFailure {
+    /// Child exited 0.
+    Success,
+    /// Transient scan miss ("no matching" / "not found" / "no device").
+    ScanMiss,
+    /// Child blew the 120 s hard bound: OS Bluetooth session is wedged.
+    Wedged,
+    /// Any other non-zero exit.
+    Failed,
+}
+
+/// Classify a sync child's stderr into an outcome.
+fn classify_sync_failure(stderr: &str) -> SyncFailure {
+    let last_line = stderr.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or(stderr);
+    let l = last_line.to_lowercase();
+    if l.contains("no matching")
+        || l.contains("not found")
+        || l.contains("no device")
+        || l.contains("scan timeout")
+        || l.contains("scan timed out")
+    {
+        return SyncFailure::ScanMiss;
+    }
+    if l.contains("timed out") || l.contains("timeout") {
+        return SyncFailure::Wedged;
+    }
+    SyncFailure::Failed
+}
+
+/// Retry policy per outcome: ScanMiss gets the full 3 attempts, Wedged is retried at
+/// most once (a wedged OS session will not un-wedge by re-scanning), Failed never.
+/// `attempt` is 0-based.
+fn should_retry(outcome: SyncFailure, attempt: usize) -> bool {
+    match outcome {
+        SyncFailure::ScanMiss => attempt < 2,
+        SyncFailure::Wedged => attempt < 1,
+        SyncFailure::Failed | SyncFailure::Success => false,
+    }
+}
+
+/// One-line diagnostic on stderr so /tmp/oura-dashboard.log carries sync telemetry.
+fn log_sync_diagnostic(attempt: usize, outcome: SyncFailure, elapsed: Duration, stderr: &str) {
+    let ts = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let snippet: String = stderr.chars().take(80).collect();
+    eprintln!(
+        "sync diagnostic: ts={ts} attempt={} outcome={outcome:?} duration={:.1}s stderr={snippet:?}",
+        attempt + 1,
+        elapsed.as_secs_f64()
+    );
+}
+
+/// Drain a child pipe to a String on its own thread so a chatty child cannot
+/// deadlock on a full pipe while we poll try_wait().
+fn drain_pipe<R: std::io::Read + Send + 'static>(pipe: R) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut pipe = pipe;
+        let mut buf = Vec::new();
+        let _ = pipe.read_to_end(&mut buf);
+        String::from_utf8_lossy(&buf).into_owned()
+    })
+}
+
 fn run_sync(db: &Path, name: &str, key_file: Option<&Path>) -> Result<String> {
     let exe = std::env::current_exe().context("locating oura binary")?;
     let mut last = String::from("sync failed");
-    for attempt in 0..3 {
+    let mut last_outcome = SyncFailure::Failed;
+    for attempt in 0..SYNC_MAX_ATTEMPTS {
+        let started = std::time::Instant::now();
         let mut c = Command::new(&exe);
         c.arg("--db")
             .arg(db)
@@ -872,31 +1028,97 @@ fn run_sync(db: &Path, name: &str, key_file: Option<&Path>) -> Result<String> {
             c.arg("--key-file").arg(k);
         }
         c.arg("sync");
-        let out = c.output().context("running `oura sync`")?;
-        if out.status.success() {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            return Ok(stdout.lines().last().unwrap_or("synced").trim().to_string());
-        }
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        last = stderr
-            .lines()
-            .last()
-            .unwrap_or("sync failed")
-            .trim()
-            .to_string();
-        // only a scan miss is worth retrying; a real error (auth, etc.) is not
-        let transient = {
-            let l = last.to_lowercase();
-            l.contains("no matching")
-                || l.contains("not found")
-                || l.contains("no device")
-                || l.contains("timed out")
-                || l.contains("timeout")
+        // Pipes are drained by threads so a chatty child cannot deadlock on a full
+        // pipe while we poll try_wait().
+        c.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = c.spawn().context("running `oura sync`")?;
+        let stdout_pipe = child.stdout.take().context("sync child stdout")?;
+        let stderr_pipe = child.stderr.take().context("sync child stderr")?;
+        let stdout_handle = drain_pipe(stdout_pipe);
+        let stderr_handle = drain_pipe(stderr_pipe);
+
+        let mut timed_out = false;
+        let mut poll_error: Option<std::io::Error> = None;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break Some(st),
+                Ok(None) => {
+                    if started.elapsed() >= Duration::from_secs(SYNC_ATTEMPT_TIMEOUT_SECS) {
+                        timed_out = true;
+                        break None;
+                    }
+                    std::thread::sleep(SYNC_POLL_INTERVAL);
+                }
+                Err(e) => {
+                    poll_error = Some(e);
+                    break None;
+                }
+            }
         };
-        if !transient || attempt == 2 {
+        if timed_out || poll_error.is_some() {
+            // Kill then reap so no zombie lingers holding the BLE session or pipes.
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let stdout_text = stdout_handle.join().unwrap_or_default();
+        let mut stderr_text = stderr_handle.join().unwrap_or_default();
+        if let Some(e) = poll_error {
+            stderr_text = format!("sync child poll error: {e}");
+        }
+
+        let outcome = if timed_out {
+            SyncFailure::Wedged
+        } else if status.map(|s| s.success()).unwrap_or(false) {
+            SyncFailure::Success
+        } else {
+            classify_sync_failure(&stderr_text)
+        };
+        last_outcome = outcome;
+        let elapsed = started.elapsed();
+        log_sync_diagnostic(attempt, outcome, elapsed, &stderr_text);
+
+        if outcome == SyncFailure::Success {
+            CONSECUTIVE_WEDGED.store(0, Ordering::Relaxed);
+            return Ok(stdout_text.lines().last().unwrap_or("synced").trim().to_string());
+        }
+
+        last = if timed_out {
+            format!(
+                "sync child timed out ({SYNC_ATTEMPT_TIMEOUT_SECS}s): the OS Bluetooth session appears wedged"
+            )
+        } else {
+            stderr_text
+                .lines()
+                .last()
+                .unwrap_or("sync failed")
+                .trim()
+                .to_string()
+        };
+
+        if !should_retry(outcome, attempt) {
             break;
         }
-        std::thread::sleep(std::time::Duration::from_secs(2));
+        std::thread::sleep(Duration::from_secs(2));
+    }
+
+    if last_outcome == SyncFailure::Wedged {
+        let n = CONSECUTIVE_WEDGED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n >= WEDGED_RESTART_THRESHOLD {
+            if std::env::var("OURA_DASH_SELF_RESTART").as_deref() == Ok("1") {
+                eprintln!(
+                    "dashboard: {n} consecutive wedged syncs, exiting so the supervisor launchd restarts us with a fresh Bluetooth session"
+                );
+                std::process::exit(75);
+            }
+            eprintln!(
+                "dashboard: warning: {n} consecutive wedged syncs (set OURA_DASH_SELF_RESTART=1 to enable automatic restart)"
+            );
+        }
+    } else if last_outcome == SyncFailure::ScanMiss {
+        // ScanMiss proves the BLE stack responded normally.
+        CONSECUTIVE_WEDGED.store(0, Ordering::Relaxed);
     }
     Err(anyhow!("{last}"))
 }
@@ -1110,18 +1332,20 @@ mod tests {
 
     #[test]
     fn fallback_fills_only_null_nights_and_keeps_python_stages() {
-        // Python staged night 0 and 2 but emitted null for night 1 (NSSA could not
-        // stage it, or no torch). The signal fallback must fill exactly night 1 and
-        // leave the Python results untouched — the Ring-5-on-PC "physiology but no
-        // sleep" report.
-        let python = json!([{"source": "nssa", "stages": [1, 2]}, Value::Null, {"source": "nssa"}]);
-        let signals = json!([{"source": "signals", "stages": [9]}, {"source": "signals", "stages": [2, 3]}, {"source": "signals"}]);
+        // Python staged nights 0 and 2 but emitted null for night 1 (NSSA could not
+        // stage it, or no torch). The fallback must fill exactly night 1 from signals
+        // and leave the Python results untouched.
+        let python = json!([{"source": "nssa", "stages": [1, 2]}, null, {"source": "nssa"}]);
+        let signals = json!([{"source": "signals"}, {"source": "signals", "stages": [2, 3]}, {"source": "signals"}]);
         let out = merge_sleep_fallback(Some(python), Some(signals)).unwrap();
-        let a = out.as_array().unwrap();
-        assert_eq!(a[0]["source"], "nssa", "python night kept");
-        assert_eq!(a[1]["source"], "signals", "null night filled from signals");
-        assert_eq!(a[1]["stages"], json!([2, 3]));
-        assert_eq!(a[2]["source"], "nssa");
+        assert_eq!(
+            out,
+            json!([
+                {"source": "nssa", "stages": [1, 2]},
+                {"source": "signals", "stages": [2, 3]},
+                {"source": "nssa"},
+            ])
+        );
     }
 
     #[test]
@@ -1140,14 +1364,48 @@ mod tests {
     }
 
     #[test]
+    fn fallback_length_follows_signals_one_per_range() {
+        // Signals are authoritative on night count/order (one per range). A Python
+        // batch shorter than signals must not drop the uncovered nights, and a Python
+        // batch longer must not append orphans that map to no range.
+        let signals = json!([{"n": 0}, {"n": 1}]);
+        // Python shorter (only night 0 staged): night 1 comes from signals.
+        assert_eq!(
+            merge_sleep_fallback(Some(json!([{"py": 0}])), Some(signals.clone())),
+            Some(json!([{"py": 0}, {"n": 1}]))
+        );
+        // Python longer: the orphan third entry is dropped.
+        assert_eq!(
+            merge_sleep_fallback(
+                Some(json!([null, {"py": 1}, {"orphan": true}])),
+                Some(signals)
+            ),
+            Some(json!([{"n": 0}, {"py": 1}]))
+        );
+    }
+
+    #[test]
     fn fallback_is_a_noop_when_signals_unavailable() {
         // No events to stage from: keep whatever Python returned rather than blanking.
-        let python = json!([Value::Null]);
+        let python = json!([null]);
         assert_eq!(
             merge_sleep_fallback(Some(python.clone()), None),
             Some(python)
         );
     }
+
+    #[test]
+    fn needs_fallback_fires_on_null_missing_or_wrong_length_only() {
+        // The gate that was the bug: a fully-staged batch of the right length needs
+        // nothing; a null night, a missing batch, or a per-range count mismatch do.
+        assert!(!sleep_batch_needs_fallback(Some(&json!([{"s": 1}, {"s": 2}])), 2));
+        assert!(sleep_batch_needs_fallback(Some(&json!([{"s": 1}, null])), 2));
+        assert!(sleep_batch_needs_fallback(None, 2));
+        assert!(sleep_batch_needs_fallback(Some(&json!([{"s": 1}])), 2)); // too short
+        assert!(sleep_batch_needs_fallback(Some(&json!([])), 1)); // empty vs one range
+        assert!(!sleep_batch_needs_fallback(Some(&json!([])), 0)); // no ranges, no work
+    }
+
 
     #[tokio::test]
     async fn live_stderr_is_drained_without_unbounded_retention() {
@@ -1187,5 +1445,41 @@ mod tests {
             parse_beat_line("No beats captured. Make sure the ring is worn."),
             None
         );
+    }
+    #[test]
+    fn classifies_sync_failures() {
+        assert_eq!(
+            classify_sync_failure("Error: no matching Oura ring found"),
+            SyncFailure::ScanMiss
+        );
+        assert_eq!(
+            classify_sync_failure("Error: no device found"),
+            SyncFailure::ScanMiss
+        );
+        assert_eq!(
+            classify_sync_failure("Error: GATT operation timed out"),
+            SyncFailure::Wedged
+        );
+        assert_eq!(
+            classify_sync_failure("Error: scan timeout after 40s"),
+            SyncFailure::ScanMiss
+        );
+        assert_eq!(
+            classify_sync_failure("Error: authentication failed"),
+            SyncFailure::Failed
+        );
+    }
+    #[test]
+    fn sync_retry_policy() {
+        // ScanMiss retries for the full 3 attempts (0-based attempt < 2).
+        assert!(should_retry(SyncFailure::ScanMiss, 0));
+        assert!(should_retry(SyncFailure::ScanMiss, 1));
+        assert!(!should_retry(SyncFailure::ScanMiss, 2));
+        // Wedged is retried at most once.
+        assert!(should_retry(SyncFailure::Wedged, 0));
+        assert!(!should_retry(SyncFailure::Wedged, 1));
+        // Failed and Success never retry.
+        assert!(!should_retry(SyncFailure::Failed, 0));
+        assert!(!should_retry(SyncFailure::Success, 0));
     }
 }
