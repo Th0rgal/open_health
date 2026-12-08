@@ -471,6 +471,7 @@ async fn json_resp(sock: &mut TcpStream, v: &Value) -> Result<()> {
 
 /// Largest request (headers + body) the dashboard accepts.
 const MAX_REQUEST: usize = 1 << 20;
+const READ_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Read one HTTP request: keep reading until the header block ends, then until
 /// `Content-Length` body bytes have arrived. A browser `fetch` POST often sends the
@@ -487,24 +488,37 @@ async fn read_request(sock: &mut TcpStream) -> Result<Vec<u8>> {
                 return Ok(buf);
             }
         }
-        let n = sock.read(&mut chunk).await?;
+        let n = tokio::time::timeout(READ_TIMEOUT, sock.read(&mut chunk))
+            .await
+            .map_err(|_| anyhow!("request read timed out"))??;
         if n == 0 {
-            return Ok(buf); // peer closed; route whatever arrived
+            if let Some(total) = want {
+                if buf.len() < total {
+                    return Err(anyhow!("truncated request body"));
+                }
+            }
+            return Ok(buf);
         }
+        let scan_from = buf.len().saturating_sub(3);
         buf.extend_from_slice(&chunk[..n]);
         if buf.len() > MAX_REQUEST {
             return Err(anyhow!("request too large"));
         }
         if want.is_none() {
-            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            if let Some(rel) = buf[scan_from..].windows(4).position(|w| w == b"\r\n\r\n") {
+                let pos = scan_from + rel;
                 let head = String::from_utf8_lossy(&buf[..pos]);
                 let len = header(&head, "content-length")
                     .and_then(|v| v.parse::<usize>().ok())
                     .unwrap_or(0);
-                if pos + 4 + len > MAX_REQUEST {
+                let total = pos
+                    .checked_add(4)
+                    .and_then(|h| h.checked_add(len))
+                    .ok_or_else(|| anyhow!("request too large"))?;
+                if total > MAX_REQUEST {
                     return Err(anyhow!("request too large"));
                 }
-                want = Some(pos + 4 + len);
+                want = Some(total);
             }
         }
     }
