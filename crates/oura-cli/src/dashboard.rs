@@ -920,19 +920,19 @@ async fn handle(
 /// Drain the ring by invoking our own binary's `sync` subcommand (reuses all the
 /// BLE + cursor logic). Returns the last stdout line on success.
 ///
-/// BLE scanning on macOS is flaky: the ring advertises only periodically (and not at
-/// all for a few seconds after a disconnect), so a single short scan often misses a
-/// ring that is right there. We use a longer scan window and retry the transient
-/// "no matching ring" miss a couple of times before giving up.
-///
-/// The child is bounded by [`SYNC_ATTEMPT_TIMEOUT_SECS`]: oura-link's scan loop makes
-/// unbounded CoreBluetooth calls that can hang forever when the OS Bluetooth session
-/// is wedged, so the child must never be trusted to exit on its own.
+// BLE scanning on macOS is flaky: the ring advertises only periodically (and not at
+// all for a few seconds after a disconnect), so a single short scan often misses a
+// ring that is right there. We use a longer scan window and retry the transient
+// "no matching ring" miss a couple of times before giving up.
+//
+// The child is bounded by `SYNC_ATTEMPT_TIMEOUT_SECS`: oura-link's scan loop makes
+// unbounded CoreBluetooth calls that can hang forever when the OS Bluetooth session
+// is wedged, so the child must never be trusted to exit on its own.
 
-/// Hard per-attempt bound for the `sync` child, in seconds. The child's own scan
-/// timeout is 40 s times 3 internal retries plus a 30 s GATT bound, so anything over
-/// 120 s means the OS Bluetooth session is wedged, not the ring absent.
-const SYNC_ATTEMPT_TIMEOUT_SECS: u64 = 120;
+/// Hard per-attempt bound for the `sync` child, in seconds. The child's own worst
+/// case is 40 s × 3 internal retries + 30 s GATT = 150 s, so 180 s gives healthy
+/// scans room to finish while still catching a wedged OS Bluetooth session.
+const SYNC_ATTEMPT_TIMEOUT_SECS: u64 = 180;
 /// How often to poll the sync child while waiting for it to exit.
 const SYNC_POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// Total sync attempts per run_sync call (ScanMiss path).
@@ -959,15 +959,18 @@ enum SyncFailure {
 
 /// Classify a sync child's stderr into an outcome.
 fn classify_sync_failure(stderr: &str) -> SyncFailure {
-    let l = stderr.to_lowercase();
-    // Wedge signals first: a hung child killed at the hard bound produces no stderr,
-    // but when the child does print a timeout of its own it still means the OS
-    // Bluetooth session is stuck (it already burned its internal retries).
+    let last_line = stderr.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or(stderr);
+    let l = last_line.to_lowercase();
+    if l.contains("no matching")
+        || l.contains("not found")
+        || l.contains("no device")
+        || l.contains("scan timeout")
+        || l.contains("scan timed out")
+    {
+        return SyncFailure::ScanMiss;
+    }
     if l.contains("timed out") || l.contains("timeout") {
         return SyncFailure::Wedged;
-    }
-    if l.contains("no matching") || l.contains("not found") || l.contains("no device") {
-        return SyncFailure::ScanMiss;
     }
     SyncFailure::Failed
 }
@@ -1002,15 +1005,16 @@ fn log_sync_diagnostic(attempt: usize, outcome: SyncFailure, elapsed: Duration, 
 fn drain_pipe<R: std::io::Read + Send + 'static>(pipe: R) -> std::thread::JoinHandle<String> {
     std::thread::spawn(move || {
         let mut pipe = pipe;
-        let mut buf = String::new();
-        let _ = pipe.read_to_string(&mut buf);
-        buf
+        let mut buf = Vec::new();
+        let _ = pipe.read_to_end(&mut buf);
+        String::from_utf8_lossy(&buf).into_owned()
     })
 }
 
 fn run_sync(db: &Path, name: &str, key_file: Option<&Path>) -> Result<String> {
     let exe = std::env::current_exe().context("locating oura binary")?;
     let mut last = String::from("sync failed");
+    let mut last_outcome = SyncFailure::Failed;
     for attempt in 0..SYNC_MAX_ATTEMPTS {
         let started = std::time::Instant::now();
         let mut c = Command::new(&exe);
@@ -1026,7 +1030,9 @@ fn run_sync(db: &Path, name: &str, key_file: Option<&Path>) -> Result<String> {
         c.arg("sync");
         // Pipes are drained by threads so a chatty child cannot deadlock on a full
         // pipe while we poll try_wait().
-        c.stdout(Stdio::piped()).stderr(Stdio::piped());
+        c.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         let mut child = c.spawn().context("running `oura sync`")?;
         let stdout_pipe = child.stdout.take().context("sync child stdout")?;
         let stderr_pipe = child.stderr.take().context("sync child stderr")?;
@@ -1051,8 +1057,8 @@ fn run_sync(db: &Path, name: &str, key_file: Option<&Path>) -> Result<String> {
                 }
             }
         };
-        if timed_out {
-            // Kill then reap so no zombie lingers holding the BLE session.
+        if timed_out || poll_error.is_some() {
+            // Kill then reap so no zombie lingers holding the BLE session or pipes.
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -1069,6 +1075,7 @@ fn run_sync(db: &Path, name: &str, key_file: Option<&Path>) -> Result<String> {
         } else {
             classify_sync_failure(&stderr_text)
         };
+        last_outcome = outcome;
         let elapsed = started.elapsed();
         log_sync_diagnostic(attempt, outcome, elapsed, &stderr_text);
 
@@ -1078,7 +1085,9 @@ fn run_sync(db: &Path, name: &str, key_file: Option<&Path>) -> Result<String> {
         }
 
         last = if timed_out {
-            "sync child timed out (120s): the OS Bluetooth session appears wedged; the dashboard will self-restart".to_string()
+            format!(
+                "sync child timed out ({SYNC_ATTEMPT_TIMEOUT_SECS}s): the OS Bluetooth session appears wedged"
+            )
         } else {
             stderr_text
                 .lines()
@@ -1088,25 +1097,28 @@ fn run_sync(db: &Path, name: &str, key_file: Option<&Path>) -> Result<String> {
                 .to_string()
         };
 
-        if outcome == SyncFailure::Wedged {
-            let n = CONSECUTIVE_WEDGED.fetch_add(1, Ordering::Relaxed) + 1;
-            if n >= WEDGED_RESTART_THRESHOLD {
-                if std::env::var("OURA_DASH_SELF_RESTART").as_deref() == Ok("1") {
-                    eprintln!(
-                        "dashboard: 3 consecutive wedged syncs, exiting so the supervisor launchd restarts us with a fresh Bluetooth session"
-                    );
-                    std::process::exit(75);
-                }
-                eprintln!(
-                    "dashboard: warning: {n} consecutive wedged syncs (set OURA_DASH_SELF_RESTART=1 to enable automatic restart)"
-                );
-            }
-        }
-
         if !should_retry(outcome, attempt) {
             break;
         }
         std::thread::sleep(Duration::from_secs(2));
+    }
+
+    if last_outcome == SyncFailure::Wedged {
+        let n = CONSECUTIVE_WEDGED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n >= WEDGED_RESTART_THRESHOLD {
+            if std::env::var("OURA_DASH_SELF_RESTART").as_deref() == Ok("1") {
+                eprintln!(
+                    "dashboard: {n} consecutive wedged syncs, exiting so the supervisor launchd restarts us with a fresh Bluetooth session"
+                );
+                std::process::exit(75);
+            }
+            eprintln!(
+                "dashboard: warning: {n} consecutive wedged syncs (set OURA_DASH_SELF_RESTART=1 to enable automatic restart)"
+            );
+        }
+    } else if last_outcome == SyncFailure::ScanMiss {
+        // ScanMiss proves the BLE stack responded normally.
+        CONSECUTIVE_WEDGED.store(0, Ordering::Relaxed);
     }
     Err(anyhow!("{last}"))
 }
@@ -1450,7 +1462,7 @@ mod tests {
         );
         assert_eq!(
             classify_sync_failure("Error: scan timeout after 40s"),
-            SyncFailure::Wedged
+            SyncFailure::ScanMiss
         );
         assert_eq!(
             classify_sync_failure("Error: authentication failed"),
