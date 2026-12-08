@@ -440,7 +440,10 @@ final class StabilityTests: XCTestCase {
         XCTAssertNil(clock.datedUnixSeconds(500_000, capturedUnix: 1_783_000_000))
         let pocket = clock.resolve(1_100_000, capturedUnix: 1_783_000_000)
         XCTAssertEqual(pocket.source, .anchor)
-        XCTAssertEqual(pocket.unix, 1_782_953_397 - 3_300, accuracy: 0.01)
+        let expectedPocket = 1_782_943_316.0
+            + Double(1_100_000 - 1_032_193) / Double(1_133_000 - 1_032_193)
+                * Double(1_782_953_397 - 1_782_943_316)
+        XCTAssertEqual(pocket.unix, expectedPocket, accuracy: 0.01)
         XCTAssertEqual(clock.resolve(1_200_000, capturedUnix: 1_783_000_000).source, .anchor)
         // Stalled counter (40 h lost between the last two anchors of the same boot).
         let early = clock.resolve(52_000_000, capturedUnix: 1_788_100_000)

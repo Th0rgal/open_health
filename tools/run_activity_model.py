@@ -18,7 +18,7 @@ import torch
 
 from _common import resolve_db, resolve_models_dir
 from activity_features import decoder_to_aad, unpack_real_step
-from epoch_time import build_epochs, is_dated, make_unix_s
+from epoch_time import build_epochs, clock_events_relation, is_dated, make_unix_s
 
 warnings.filterwarnings("ignore", message=".*searchsorted.*")
 
@@ -221,8 +221,9 @@ def main():
     if not MODEL.exists():
         sys.exit(f"error: model not found: {MODEL}")
     db = sqlite3.connect(str(db_path))
+    rel = clock_events_relation(db)
     rows = db.execute(
-        "SELECT ring_timestamp,tag,decoded_json,captured_unix FROM events "
+        f"SELECT ring_timestamp,tag,decoded_json,captured_unix FROM {rel} "
         "WHERE decoded_json IS NOT NULL ORDER BY captured_unix,id"
     ).fetchall()
     if not rows:
