@@ -31,7 +31,11 @@ def _emit(label: str, value: str, host: str) -> None:
     ctx.log.alert(f"[OURA TOKEN] {host} {label}: {value}")
     # Credentials: create owner-only, and restrict a pre-existing file before appending.
     fd = os.open(OUT, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-    os.fchmod(fd, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+    except BaseException:
+        os.close(fd)
+        raise
     with os.fdopen(fd, "a") as f:
         f.write(f"{host}\t{label}\t{value}\n")
 

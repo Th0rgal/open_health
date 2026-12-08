@@ -112,14 +112,17 @@ struct ResearchExportView: View {
 
     private func mark() {
         let path = DB.url.path
+        let submitted = markerLabel
         marking = true
-        Task {
-            let result = await ResearchMarker.save(label: markerLabel) { try addResearchMarker(dbPath: path, label: $0) }
+        Task { @MainActor in
+            let result = await ResearchMarker.save(label: submitted) { try addResearchMarker(dbPath: path, label: $0) }
             marking = false
             switch result {
             case .success(let unix):
                 lastMarker = Date(timeIntervalSince1970: unix)
-                markerLabel = ""
+                if markerLabel == submitted {
+                    markerLabel = ""
+                }
                 message = nil
             case .failure(let error):
                 message = "Could not save the marker: \(error.localizedDescription)"
