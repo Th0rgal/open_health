@@ -1,7 +1,7 @@
 import SwiftUI
 
 // Full-page, research-grade sleep & activity reports — the iOS counterpart to the web
-// dashboard's `sleepReport`/`activityReport` (see docs/clients-web-and-ios.md). The raw
+// dashboard's `sleepReport`/`activityReport` (see docs/clients.md). The raw
 // per-night signal series arrive from build_summary (NightRow.series); the hypnogram is
 // the on-device SleepNet output (NightRow.stages, TORCH build). Sleep metrics + debt are
 // computed here in Swift, mirroring crates/oura-summary so both clients agree.
