@@ -18,7 +18,12 @@ pub fn run(url: &str, title: &str) -> Result<()> {
         .with_inner_size(tao::dpi::LogicalSize::new(1280.0, 850.0))
         .build(&event_loop)?;
 
-    let builder = WebViewBuilder::new().with_url(url);
+    let allowed_origin = url.trim_end_matches('/').to_string();
+    let builder = WebViewBuilder::new()
+        .with_url(url)
+        .with_navigation_handler(move |uri| {
+            uri == allowed_origin || uri.starts_with(&format!("{allowed_origin}/"))
+        });
 
     #[cfg(not(target_os = "linux"))]
     let _webview = builder.build(&window)?;

@@ -27,8 +27,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: appimage-rust-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
-          restore-keys: appimage-rust-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}-
+          key: appimage-rust-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: appimage-rust-${{ runner.arch }}-
       - name: Install system dependencies
         run: |
           sudo apt-get update
@@ -70,12 +70,13 @@ jobs:
       - name: Publish release asset
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
         run: |
-          TAG="${{ github.ref_name }}"
           ASSET_FILE="dist/OpenHealth-x86_64.AppImage"
           if [ ! -f "$ASSET_FILE" ]; then
-            FOUND=$(find dist -name "*AppImage" | head -n 1)
-            cp "$FOUND" "$ASSET_FILE"
+            echo "Error: expected artifact $ASSET_FILE not found" >&2
+            exit 1
           fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$ASSET_FILE" --clobber

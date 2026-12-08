@@ -8,13 +8,6 @@ fi
 
 export PATH="$APPDIR/usr/bin:$PATH"
 
-# Ensure Bluetooth pairing agent is running on Linux if available
-if command -v bt-agent >/dev/null 2>&1; then
-    if ! pgrep -x bt-agent >/dev/null 2>&1; then
-        bt-agent -c NoInputNoOutput -d 2>/dev/null || true
-    fi
-fi
-
 # Detect database path if not explicitly provided
 if [ -z "${OURA_DB_FILE:-}" ]; then
     if [ -f "$HOME/.bashrc" ]; then
@@ -50,10 +43,10 @@ if [ -z "${OURA_KEY_FILE:-}" ]; then
 fi
 
 if [ -z "${OURA_KEY_FILE:-}" ] || [ ! -f "${OURA_KEY_FILE:-}" ]; then
-    if [ -f "$HOME/Dropbox/open_health/oura.key" ]; then
-        OURA_KEY_FILE="$HOME/Dropbox/open_health/oura.key"
-    elif [ -n "${OURA_DB_FILE:-}" ] && [ -f "$(dirname "$OURA_DB_FILE")/oura.key" ]; then
+    if [ -n "${OURA_DB_FILE:-}" ] && [ -f "$(dirname "$OURA_DB_FILE")/oura.key" ]; then
         OURA_KEY_FILE="$(dirname "$OURA_DB_FILE")/oura.key"
+    elif [ -f "$HOME/Dropbox/open_health/oura.key" ]; then
+        OURA_KEY_FILE="$HOME/Dropbox/open_health/oura.key"
     elif [ -f "$HOME/open_health/oura.key" ]; then
         OURA_KEY_FILE="$HOME/open_health/oura.key"
     fi

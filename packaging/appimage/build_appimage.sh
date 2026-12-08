@@ -30,15 +30,19 @@ if [ -f "$ICON_SRC" ]; then
     ln -sf open-health.png "$APPDIR/.DirIcon"
 fi
 
-# Locate or download appimagetool
+# Locate or download pinned appimagetool (AppImage/appimagetool 1.9.0)
 APPIMAGETOOL="${APPIMAGETOOL:-appimagetool}"
+APPIMAGETOOL_VERSION="1.9.0"
+APPIMAGETOOL_URL="https://github.com/AppImage/appimagetool/releases/download/${APPIMAGETOOL_VERSION}/appimagetool-x86_64.AppImage"
 if ! command -v "$APPIMAGETOOL" >/dev/null 2>&1; then
-    APPIMAGETOOL="$HOME/.local/bin/appimagetool"
+    APPIMAGETOOL="$HOME/.local/bin/appimagetool-${APPIMAGETOOL_VERSION}"
     if [ ! -x "$APPIMAGETOOL" ]; then
-        echo "==> Downloading appimagetool..."
+        echo "==> Downloading appimagetool ${APPIMAGETOOL_VERSION}..."
         mkdir -p "$(dirname "$APPIMAGETOOL")"
-        curl -L -o "$APPIMAGETOOL" https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64.AppImage
-        chmod +x "$APPIMAGETOOL"
+        TMP_TOOL="${APPIMAGETOOL}.tmp"
+        curl -fsSL -o "$TMP_TOOL" "$APPIMAGETOOL_URL"
+        chmod +x "$TMP_TOOL"
+        mv "$TMP_TOOL" "$APPIMAGETOOL"
     fi
 fi
 
@@ -49,12 +53,15 @@ OUTPUT_FILE="$OUTPUT_DIR/OpenHealth.AppImage"
 echo "==> Packaging AppImage to $OUTPUT_FILE..."
 ARCH=x86_64 "$APPIMAGETOOL" "$APPDIR" "$OUTPUT_FILE"
 
-# Install desktop entry if running for local user
-if [ -d "$HOME/.local/share/applications" ]; then
+# Install desktop entry only when opted in (avoid mutating $HOME in CI)
+if [ "${INSTALL_DESKTOP:-0}" = "1" ] && [ -d "$HOME/.local/share/applications" ]; then
     echo "==> Updating desktop launcher and icon..."
     mkdir -p "$HOME/.local/share/icons/hicolor/512x512/apps"
-    cp "$APPDIR/open-health.png" "$HOME/.local/share/icons/hicolor/512x512/apps/open-health.png"
-    sed "s|^Exec=AppRun|Exec=$OUTPUT_FILE|" "$APPDIR/open-health.desktop" > "$HOME/.local/share/applications/open-health.desktop"
+    if [ -f "$APPDIR/open-health.png" ]; then
+        cp "$APPDIR/open-health.png" "$HOME/.local/share/icons/hicolor/512x512/apps/open-health.png"
+    fi
+    ABS_OUTPUT="$(readlink -f "$OUTPUT_FILE")"
+    sed "s|^Exec=AppRun|Exec=$ABS_OUTPUT|" "$APPDIR/open-health.desktop" > "$HOME/.local/share/applications/open-health.desktop"
     update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
 fi
 
