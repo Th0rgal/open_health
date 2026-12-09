@@ -36,6 +36,11 @@ on:
         description: TestFlight "what to test" note (optional)
         required: false
         default: ""
+      unsigned_check:
+        description: Device build check only — archive WITHOUT signing (no Apple account/secrets needed), skips export/upload
+        type: boolean
+        required: false
+        default: false
 
 concurrency:
   group: testflight
@@ -83,6 +88,7 @@ jobs:
           rustup target add aarch64-apple-ios aarch64-apple-ios-sim
 
       - name: Write App Store Connect API key
+        if: inputs.unsigned_check != true
         run: |
           if [ -z "$KEY_ID" ] || [ -z "$ISSUER_ID" ] || [ -z "$PRIVATE_KEY" ]; then
             echo "::error::missing App Store Connect API key secrets (KEY_ID / ISSUER_ID / PRIVATE_KEY)"
@@ -106,6 +112,19 @@ jobs:
       - name: Archive (device, Release, automatic signing)
         working-directory: apps/ios/OuraApp
         run: |
+          if [ "${{ inputs.unsigned_check }}" = "true" ]; then
+            # device build validation only: no signing, no Apple account needed
+            xcodebuild archive \
+              -project OuraApp.xcodeproj \
+              -scheme OuraApp \
+              -configuration Release \
+              -destination 'generic/platform=iOS' \
+              -archivePath build/OuraApp.xcarchive \
+              CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+              MARKETING_VERSION="$MARKETING_VERSION" \
+              CURRENT_PROJECT_VERSION="${{ steps.version.outputs.build }}"
+            exit 0
+          fi
           xcodebuild archive \
             -project OuraApp.xcodeproj \
             -scheme OuraApp \
@@ -120,6 +139,7 @@ jobs:
             CURRENT_PROJECT_VERSION="${{ steps.version.outputs.build }}"
 
       - name: Write ExportOptions.plist
+        if: inputs.unsigned_check != true
         working-directory: apps/ios/OuraApp
         run: |
           if [ "$UPLOAD" = "true" ]; then DEST=upload; else DEST=export; fi
@@ -140,6 +160,7 @@ jobs:
           cat build/ExportOptions.plist
 
       - name: Export + upload to TestFlight
+        if: inputs.unsigned_check != true
         working-directory: apps/ios/OuraApp
         run: |
           xcodebuild -exportArchive \
@@ -153,7 +174,7 @@ jobs:
             | tee build/export.log
 
       - name: Upload .ipa artifact
-        if: env.UPLOAD != 'true'
+        if: env.UPLOAD != 'true' && inputs.unsigned_check != true
         uses: actions/upload-artifact@v4
         with:
           name: OuraApp-${{ env.MARKETING_VERSION }}-${{ steps.version.outputs.build }}
@@ -167,6 +188,7 @@ jobs:
             echo "### TestFlight build $MARKETING_VERSION (${{ steps.version.outputs.build }})"
             echo ""
             echo "- uploaded: \`$UPLOAD\`"
+            echo "- unsigned device build check: \`${{ inputs.unsigned_check }}\`"
             echo "- commit: \`${{ github.sha }}\`"
             if [ -f apps/ios/OuraApp/build/export.log ]; then
               echo ""

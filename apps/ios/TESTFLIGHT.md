@@ -23,6 +23,9 @@ files**: signing is automatic and driven by an App Store Connect API key.
 4. Repo → **Actions → TestFlight → Run workflow**: set `marketing_version` (default
    `0.1.3`), leave `build_number` empty to auto-assign `1000 + run number`, keep
    `upload = true`. Set `upload = false` to only produce a signed `.ipa` artifact.
+   Set `unsigned_check = true` to validate the **device** build (archive without
+   signing, no Apple account or secrets needed) — useful to check that the
+   `ios-arm64` slice links before touching App Store Connect.
 
 The archived build is the **model-free** spec (`project-ci.yml`): Rust `OuraCore.xcframework`
 + Swift app, no libtorch / `.ptl` models / bundled `oura.db`. That covers BLE ring sync,
