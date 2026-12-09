@@ -4,13 +4,40 @@ The simulator dev harness (`OuraApp/build_run.sh`) is for quick local runs. Test
 needs a **signed device archive**. Everything below the signing step is scaffolded;
 signing requires *your* Apple Developer account.
 
+## No Mac? Use the GitHub Actions workflow (recommended)
+
+`.github/workflows/testflight.yml` builds the signed device archive on a GitHub-hosted
+`macos-15` runner and uploads it to TestFlight — **no Mac, no Xcode, no certificate
+files**: signing is automatic and driven by an App Store Connect API key.
+
+1. Create an App Store Connect API key (App Store Connect → Users and Access →
+   Integrations → App Store Connect API → **+**), role **App Manager**, download the
+   `AuthKey_<KEY_ID>.p8` (downloadable **once**).
+2. Add three repository secrets (repo → Settings → Secrets and variables → Actions):
+   - `APPSTORE_CONNECT_KEY_ID` — the 10-character key id
+   - `APPSTORE_CONNECT_ISSUER_ID` — the issuer UUID shown above the key list
+   - `APPSTORE_CONNECT_PRIVATE_KEY` — the full `.p8` PEM contents (base64 of the file
+     also works; the workflow detects both)
+3. Make sure the app `md.thomas.openoura` exists in App Store Connect and that its App ID
+   has **HealthKit** enabled (`OuraApp.entitlements` requires it).
+4. Repo → **Actions → TestFlight → Run workflow**: set `marketing_version` (default
+   `0.1.3`), leave `build_number` empty to auto-assign `1000 + run number`, keep
+   `upload = true`. Set `upload = false` to only produce a signed `.ipa` artifact.
+
+The archived build is the **model-free** spec (`project-ci.yml`): Rust `OuraCore.xcframework`
++ Swift app, no libtorch / `.ptl` models / bundled `oura.db`. That covers BLE ring sync,
+the ring-clock anchoring and Research Export — i.e. the timestamp fix. The on-device
+hypnogram / CVA / activity models still require the full `project.yml` build (see below).
+
+Xcode Cloud (`.github`‑free, Apple-hosted) is the alternative; see `XCODE_CLOUD.md`.
+
 ## One-time
 - **Apple Developer Program** membership ($99/yr).
 - Register the App ID **`md.thomas.openoura`** and create the app in App Store Connect.
 - Install xcodegen: `brew install xcodegen`.
 
-## Build & upload
-Current upload version is configured as **0.1.2 (42)** in
+## Build & upload (with a Mac)
+Current upload version is configured as **0.1.3 (43)** in
 `OuraApp/project.yml` and `OuraApp/project-ci.yml`.
 
 ```bash
@@ -68,7 +95,9 @@ older local `.ptl` file.
 
 ## Still on you
 - **Signing**: Team ID + a distribution provisioning profile (only you can do this).
-- **Version bumps**: `MARKETING_VERSION` / `CURRENT_PROJECT_VERSION` in `project.yml`.
+- **Version bumps**: `MARKETING_VERSION` / `CURRENT_PROJECT_VERSION` in `project.yml`
+  and `project-ci.yml` (the TestFlight workflow overrides both per run, so a manual bump
+  is only needed for local archives).
 - **Data**: the local `project.yml` build bundles `oura.db` when that gitignored file is
   present, which is useful for a personal TestFlight. The Xcode Cloud `project-ci.yml`
   build does not bundle `oura.db`, `.ptl` models, or LibTorch.

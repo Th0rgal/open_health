@@ -1,0 +1,177 @@
+name: TestFlight
+
+# Mac-free TestFlight pipeline: a GitHub-hosted macOS runner builds the device
+# archive, signs it with automatic provisioning driven by an App Store Connect
+# API key (no certificate/profile secrets, no local Mac), and uploads it.
+#
+# The archived target is the MODEL-FREE project-ci.yml spec: Rust OuraCore
+# xcframework + Swift app, no libtorch / .ptl models / bundled oura.db. That is
+# enough for BLE ring sync + Research Export (the timestamp-anchoring fix).
+#
+# Required repository secrets (Settings → Secrets and variables → Actions):
+#   APPSTORE_CONNECT_KEY_ID        App Store Connect API key id (10 chars)
+#   APPSTORE_CONNECT_ISSUER_ID     issuer id (UUID)
+#   APPSTORE_CONNECT_PRIVATE_KEY   contents of AuthKey_<KEY_ID>.p8 (PEM, multi-line)
+# The key needs the App Manager (or Developer) role, and the app
+# md.thomas.openoura must already exist in App Store Connect with HealthKit
+# enabled on its App ID (the entitlements file asks for HealthKit).
+
+on:
+  workflow_dispatch:
+    inputs:
+      marketing_version:
+        description: CFBundleShortVersionString (marketing version)
+        required: false
+        default: "0.1.3"
+      build_number:
+        description: CFBundleVersion (must be unused for this marketing version; empty = 1000 + run number)
+        required: false
+        default: ""
+      upload:
+        description: Upload to TestFlight (false = archive + export .ipa as an artifact only)
+        type: boolean
+        required: false
+        default: true
+      notes:
+        description: TestFlight "what to test" note (optional)
+        required: false
+        default: ""
+
+concurrency:
+  group: testflight
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  archive-upload:
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      KEY_ID: ${{ secrets.APPSTORE_CONNECT_KEY_ID }}
+      ISSUER_ID: ${{ secrets.APPSTORE_CONNECT_ISSUER_ID }}
+      PRIVATE_KEY: ${{ secrets.APPSTORE_CONNECT_PRIVATE_KEY }}
+      MARKETING_VERSION: ${{ inputs.marketing_version }}
+      UPLOAD: ${{ inputs.upload }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: testflight-rust-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: testflight-rust-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}-
+
+      - name: Resolve build number
+        id: version
+        run: |
+          if [ -n "${{ inputs.build_number }}" ]; then
+            BUILD="${{ inputs.build_number }}"
+          else
+            BUILD=$((1000 + ${{ github.run_number }}))
+          fi
+          echo "build=$BUILD" >> "$GITHUB_OUTPUT"
+          echo "TestFlight build: $MARKETING_VERSION ($BUILD)"
+
+      - name: Install build tools
+        run: |
+          brew install xcodegen
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+
+      - name: Write App Store Connect API key
+        run: |
+          if [ -z "$KEY_ID" ] || [ -z "$ISSUER_ID" ] || [ -z "$PRIVATE_KEY" ]; then
+            echo "::error::missing App Store Connect API key secrets (KEY_ID / ISSUER_ID / PRIVATE_KEY)"
+            exit 1
+          fi
+          install -m 600 /dev/null "$RUNNER_TEMP/AuthKey.p8"
+          printf '%s\n' "$PRIVATE_KEY" > "$RUNNER_TEMP/AuthKey.p8"
+          # the .p8 must start with the PEM header; tolerate a base64-wrapped secret
+          if ! head -1 "$RUNNER_TEMP/AuthKey.p8" | grep -q 'BEGIN PRIVATE KEY'; then
+            printf '%s' "$PRIVATE_KEY" | base64 --decode > "$RUNNER_TEMP/AuthKey.p8"
+          fi
+          head -1 "$RUNNER_TEMP/AuthKey.p8"
+
+      - name: Build Rust OuraCore xcframework (device + simulator)
+        run: bash apps/ios/build-xcframework.sh
+
+      - name: Generate Xcode project (model-free spec)
+        working-directory: apps/ios/OuraApp
+        run: xcodegen generate --spec project-ci.yml
+
+      - name: Archive (device, Release, automatic signing)
+        working-directory: apps/ios/OuraApp
+        run: |
+          xcodebuild archive \
+            -project OuraApp.xcodeproj \
+            -scheme OuraApp \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/OuraApp.xcarchive \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$RUNNER_TEMP/AuthKey.p8" \
+            -authenticationKeyID "$KEY_ID" \
+            -authenticationKeyIssuerID "$ISSUER_ID" \
+            MARKETING_VERSION="$MARKETING_VERSION" \
+            CURRENT_PROJECT_VERSION="${{ steps.version.outputs.build }}"
+
+      - name: Write ExportOptions.plist
+        working-directory: apps/ios/OuraApp
+        run: |
+          if [ "$UPLOAD" = "true" ]; then DEST=upload; else DEST=export; fi
+          cat > build/ExportOptions.plist <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>destination</key><string>$DEST</string>
+            <key>teamID</key><string>BQ6Z84B8L5</string>
+            <key>signingStyle</key><string>automatic</string>
+            <key>uploadSymbols</key><true/>
+            <key>manageAppVersionAndBuildNumber</key><false/>
+          </dict>
+          </plist>
+          PLIST
+          cat build/ExportOptions.plist
+
+      - name: Export + upload to TestFlight
+        working-directory: apps/ios/OuraApp
+        run: |
+          xcodebuild -exportArchive \
+            -archivePath build/OuraApp.xcarchive \
+            -exportOptionsPlist build/ExportOptions.plist \
+            -exportPath build/export \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$RUNNER_TEMP/AuthKey.p8" \
+            -authenticationKeyID "$KEY_ID" \
+            -authenticationKeyIssuerID "$ISSUER_ID" \
+            | tee build/export.log
+
+      - name: Upload .ipa artifact
+        if: env.UPLOAD != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: OuraApp-${{ env.MARKETING_VERSION }}-${{ steps.version.outputs.build }}
+          path: apps/ios/OuraApp/build/export/*.ipa
+          if-no-files-found: error
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### TestFlight build $MARKETING_VERSION (${{ steps.version.outputs.build }})"
+            echo ""
+            echo "- uploaded: \`$UPLOAD\`"
+            echo "- commit: \`${{ github.sha }}\`"
+            if [ -f apps/ios/OuraApp/build/export.log ]; then
+              echo ""
+              echo '```'
+              grep -iE "error|warning: |upload|EXPORT SUCCEEDED|EXPORT FAILED" apps/ios/OuraApp/build/export.log | tail -40 || true
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
