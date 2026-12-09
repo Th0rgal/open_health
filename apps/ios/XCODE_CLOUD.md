@@ -1,5 +1,10 @@
 # Xcode Cloud → auto TestFlight on merge (model-free)
 
+> Alternative to the Mac-free GitHub Actions pipeline in `.github/workflows/testflight.yml`
+> (see `TESTFLIGHT.md`). Both archive the same model-free `project-ci.yml` target; use
+> GitHub Actions if you would rather manage one App Store Connect API key than an Xcode
+> Cloud workflow.
+
 A clean Xcode Cloud checkout has **none** of the gitignored build inputs
 (`OuraCore.xcframework`, `OuraApp.xcodeproj`, libtorch, the `.ptl` models, `oura.db`).
 So CI builds the **model-free** target: it rebuilds the Rust xcframework and generates
