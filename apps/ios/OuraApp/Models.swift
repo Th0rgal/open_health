@@ -385,9 +385,11 @@ extension Summary {
     }
 
     // the primary sleep you woke from on the morning of `day` — the longest in-bed night
-    // wins over same-morning naps. Falls back to a MM-DD match for older data lacking ymd.
+    // wins over same-morning naps. A day with only naps has no night: the longest doze on
+    // the evening after a night the ring missed is not that night. Falls back to a MM-DD
+    // match for older data lacking ymd. Kept identical to the web dashboard's nightForDay().
     func night(forDay day: String) -> NightRow? {
-        let cands = nights.filter { wakeYmd($0) == day }
+        let cands = nights.filter { wakeYmd($0) == day && ($0.in_bed_h ?? 0) >= Summary.mainSleepHours }
         if let best = cands.max(by: { ($0.in_bed_h ?? 0) < ($1.in_bed_h ?? 0) }) { return best }
         return nights.first { $0.ymd == nil && ($0.date ?? "").hasSuffix(String(day.suffix(5))) }
     }
@@ -490,8 +492,14 @@ struct WakingActivityTimeline {
 }
 
 extension Summary {
+    /// A sleep this long is a night; anything shorter is a nap or an evening doze.
+    /// Same as the web dashboard's MAIN_SLEEP_H.
+    static let mainSleepHours: Double = 3
+}
+
+extension Summary {
     func wakingActivityTimeline(for day: String, now: Date = Date()) -> WakingActivityTimeline {
-        let recentMainSleeps = Array(nights.filter { ($0.in_bed_h ?? 0) >= 3 }.prefix(14))
+        let recentMainSleeps = Array(nights.filter { ($0.in_bed_h ?? 0) >= Summary.mainSleepHours }.prefix(14))
         let wake = night(forDay: day)?.end.flatMap(clockHour)
             ?? median(recentMainSleeps.compactMap { $0.end.flatMap(clockHour) })
             ?? 6

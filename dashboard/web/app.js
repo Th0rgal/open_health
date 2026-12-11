@@ -209,10 +209,15 @@ function dayKeys(d) {
   return [...set].filter(Boolean).sort().reverse();
 }
 
+// A sleep this long is a night; anything shorter is a nap or an evening doze.
+const MAIN_SLEEP_H = 3;
+
 // the primary sleep you woke from on the morning of `ymd` — the longest in-bed night
-// wins over same-morning naps. Falls back to a MM-DD match for older data lacking ymd.
+// wins over same-morning naps. A day with only naps has no night: the longest doze on
+// the evening after a night the ring missed is not that night. Falls back to a MM-DD
+// match for older data lacking ymd. Kept identical to the iOS app's night(forDay:).
 function nightForDay(d, ymd) {
-  const cands = (d.nights || []).filter((n) => wakeYmd(n) === ymd);
+  const cands = (d.nights || []).filter((n) => wakeYmd(n) === ymd && (n.in_bed_h || 0) >= MAIN_SLEEP_H);
   if (cands.length) return cands.reduce((a, b) => ((b.in_bed_h || 0) > (a.in_bed_h || 0) ? b : a));
   return (d.nights || []).find((n) => n.ymd == null && (n.date || "").endsWith(ymd.slice(5))) || null;
 }

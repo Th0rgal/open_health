@@ -72,6 +72,17 @@ class DayPairingTest {
     }
 
     @Test
+    fun `a day with only naps has no night`() {
+        // The ring missed the night ending on 03-02; that evening's 30-minute doze also
+        // wakes on 03-02 (21:39-22:11) but is not the night.
+        val s = Summary(nights = listOf(night("2026-03-02", "21:39", "22:11", inBedH = 0.5)))
+        assertNull(s.nightForDay("2026-03-02"))
+        // a 3 h sleep is a night
+        val main = Summary(nights = listOf(night("2026-03-01", "23:10", "02:10", inBedH = 3.0)))
+        assertEquals(3.0, main.nightForDay("2026-03-02")?.inBedH!!, 1e-9)
+    }
+
+    @Test
     fun `legacy nights without ymd match on the MM-DD suffix`() {
         // Older rows carry no `ymd`, so the wake-date filter finds nothing and the
         // fallback matches the last five characters of the day key against `date`.
