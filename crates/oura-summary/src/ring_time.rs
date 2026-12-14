@@ -32,6 +32,11 @@ const ANCHOR_AGREEMENT_FRACTION: f64 = 0.02;
 // A few hours tolerate clock corrections/timezone setup without allowing a replayed
 // pre-reboot high ds value to fabricate weeks of future data.
 const FUTURE_SLACK_S: f64 = 6.0 * 3600.0;
+// A ring coming back from a flat battery logs its first time_sync a decisecond or so
+// *before* the ring_start, so the reboot that marks a stall sits just past the
+// anchor that closes it. A minute covers that boot sequence without reaching into
+// the next interval.
+const BOOT_AFTER_ANCHOR_SLACK_DS: i64 = 60 * 10;
 
 /// Why an event or sleep window could not be placed on the calendar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -319,7 +324,7 @@ impl RingClock {
                         .boots
                         .iter()
                         .copied()
-                        .filter(|b| *b > before.0 && *b <= after.0)
+                        .filter(|b| *b > before.0 && *b <= after.0 + BOOT_AFTER_ANCHOR_SLACK_DS)
                         .collect();
                     let first = boots.iter().min().copied();
                     let boot = boots.iter().max().copied();
@@ -735,6 +740,38 @@ mod tests {
         );
         let late = clock.resolve(25_000_000, captured);
         assert!((late.unix - (after.1 as f64 - (after.0 - 25_000_000) as f64 / 10.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn ring_start_just_after_the_closing_anchor_marks_the_stall() {
+        // Ring 5, Dec 2026: last anchor 12-11 17:19, battery died, the ring came back
+        // on the charger 12-14 16:08 having lost ~10.1 h. It logs time_sync at ds
+        // 14_950_797 and ring_start one ds later, and the nights in between were only
+        // downloaded after the reboot. They must keep the pre-stall offset.
+        let before = (12_763_836_i64, 1_797_009_551_i64);
+        let after = (14_950_797_i64, 1_797_264_513_i64);
+        let captured = 1_797_265_959_i64;
+        let night = 13_400_000_i64;
+        let clock = RingClock::from_events(&[
+            event(
+                before.0,
+                0x42,
+                &format!(r#"{{"unix_time":{}}}"#, before.1),
+                1_797_265_485,
+            ),
+            event(night, 1, "{}", captured),
+            event(
+                after.0,
+                0x42,
+                &format!(r#"{{"unix_time":{}}}"#, after.1),
+                captured,
+            ),
+            event(after.0 + 1, 0x41, "{}", captured),
+        ]);
+        let got = clock.resolve(night, captured);
+        assert_eq!(got.source, ClockSource::Anchor);
+        let early = before.1 as f64 + (night - before.0) as f64 / 10.0;
+        assert!((got.unix - early).abs() < 0.01, "got {} want {}", got.unix, early);
     }
 
     #[test]
