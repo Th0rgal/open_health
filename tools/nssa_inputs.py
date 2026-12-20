@@ -93,6 +93,10 @@ def collect_nssa_inputs(rows, start_ds, end_ds, captured_unix, unix_ms, correct_
     ibi=[(ts, ibi, amp, validity)], temp=[(ts, value)]).
     """
     start_ms, end_ms = unix_ms(start_ds, captured_unix), unix_ms(end_ds, captured_unix)
+    # The bedtime's own ms per ds. The RingClock spreads time the ring lost (a slow
+    # clock on a low battery, ~2.4% one night) across the gap, so assuming 100 ms/ds
+    # put events hours into a long night more than 5 min off and dropped them all.
+    ms_per_ds = (end_ms - start_ms) / (end_ds - start_ds) if end_ds > start_ds else 100
     acm_events, ibi_events, temp_events = [], [], []
     for ds, tag, value, captured, body in rows:
         if tag not in (TAG_ACM, TAG_IBI, TAG_TEMP):
@@ -102,7 +106,7 @@ def collect_nssa_inputs(rows, start_ds, end_ds, captured_unix, unix_ms, correct_
         if not start_ds - 6000 <= ds <= end_ds + 6000:
             continue
         event_ms = unix_ms(ds, captured)
-        if abs(event_ms - (start_ms + (ds - start_ds) * 100)) > 300000:
+        if abs(event_ms - (start_ms + (ds - start_ds) * ms_per_ds)) > 300000:
             continue
         # The app queries DbRawEvents by event time inside the bedtime.
         if not start_ms <= event_ms <= end_ms:

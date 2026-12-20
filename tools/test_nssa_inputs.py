@@ -74,6 +74,24 @@ class StreamTests(unittest.TestCase):
         self.assertTrue(all(v == 1 for _, _, _, v in inputs["ibi"][1:]))
 
 
+    def test_a_slow_ring_clock_keeps_the_whole_night(self):
+        # The ring lost 2.4% overnight; the clock spreads that loss across the night,
+        # so 11 h in an event sits ~16 min off 100 ms/ds. It must still be kept.
+        acm = bytes(12)
+        night = 396_000  # 11 h of ds
+        rows = [(ds, 0x72, {}, 0, acm) for ds in range(0, night + 1, 36_000)]
+        inputs = collect_nssa_inputs(rows, 0, night, 0, lambda ds, cu: round(ds * 102.4), correct_ibis)
+        self.assertEqual(len(inputs["acm"]), len(rows))
+
+    def test_rows_from_another_boot_are_still_rejected(self):
+        acm = bytes(12)
+        # same ds range, but the clock places this row's boot 20 min away
+        rows = [(1000, 0x72, {}, 0, acm), (2000, 0x72, {}, 1, acm)]
+        clock = lambda ds, cu: ds * 100 + (1_200_000 if cu == 1 else 0)
+        inputs = collect_nssa_inputs(rows, 0, 36_000, 0, clock, correct_ibis)
+        self.assertEqual([t for t, _ in inputs["acm"]], [100_000])
+
+
 class FixtureTests(unittest.TestCase):
     def test_shared_swift_fixture_is_current(self):
         fixture = make_nssa_fixture.FIXTURE.read_text()
