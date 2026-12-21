@@ -29,6 +29,12 @@ fn parse_tz_offset(value: &str) -> std::result::Result<f64, String> {
     else { Err("UTC offset must be finite and within -24..24 hours".to_owned()) }
 }
 
+fn parse_auto_sync_hours(value: &str) -> std::result::Result<f64, String> {
+    let hours: f64 = value.parse().map_err(|_| "auto-sync interval must be hours, e.g. 2".to_owned())?;
+    if hours.is_finite() && hours >= 0.0 { Ok(hours) }
+    else { Err("auto-sync interval must be 0 (off) or a positive number of hours".to_owned()) }
+}
+
 /// Query the machine's local timezone offset in hours from UTC.
 fn local_tz_offset_hours() -> f64 {
     #[cfg(unix)]
@@ -297,6 +303,16 @@ enum Command {
         /// via `$OURA_BLOOD_FILES`.
         #[arg(long, value_name = "DIR")]
         blood_files: Option<PathBuf>,
+        /// Also answer for this host name (repeatable), e.g. the Mac's `tailscale
+        /// serve` name, to open the dashboard from your phone. The server still
+        /// listens on 127.0.0.1 only.
+        #[arg(long = "allow-host", value_name = "HOST")]
+        allow_host: Vec<String>,
+        /// Sync the ring in the background: once at startup, then whenever the
+        /// newest sync is this many hours old, retrying every 10 minutes while the
+        /// ring is out of range (0 = off). Needs the auth key.
+        #[arg(long, default_value_t = 0.0, value_name = "HOURS", value_parser = parse_auto_sync_hours)]
+        auto_sync_hours: f64,
     },
     /// Launch the native Open Health desktop application.
     #[cfg(feature = "appimage")]
@@ -549,6 +565,8 @@ async fn main() -> Result<()> {
             weight,
             dna_files,
             blood_files,
+            allow_host,
+            auto_sync_hours,
         } => {
             let seed = dashboard::Demographics {
                 sex: sex.chars().next().unwrap_or('M').to_ascii_uppercase(),
@@ -575,6 +593,8 @@ async fn main() -> Result<()> {
                 cli.name.clone(),
                 cli.key_file.clone(),
                 seed,
+                allow_host.clone(),
+                *auto_sync_hours,
             );
 
             #[cfg(feature = "appimage")]
@@ -626,6 +646,8 @@ async fn main() -> Result<()> {
                 cli.name.clone(),
                 cli.key_file.clone(),
                 seed,
+                Vec::new(),
+                0.0,
             );
 
             tokio::spawn(server);

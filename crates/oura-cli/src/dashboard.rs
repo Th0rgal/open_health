@@ -35,6 +35,7 @@ const DNA_CSS: &str = include_str!("../../../dashboard/web/dna.css");
 const BLOOD_HTML: &str = include_str!("../../../dashboard/web/blood.html");
 const BLOOD_JS: &str = include_str!("../../../dashboard/web/blood.js");
 const BLOOD_CSS: &str = include_str!("../../../dashboard/web/blood.css");
+const MANIFEST: &str = include_str!("../../../dashboard/web/manifest.webmanifest");
 
 fn read_ring_key(path: Option<&Path>) -> Result<String> {
     let path = path.ok_or_else(|| anyhow!("dashboard was started without --key-file"))?;
@@ -364,6 +365,7 @@ fn cached_summary(db: &Path, tz: f64) -> Result<Arc<Value>> {
     Ok(value)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn serve(
     port: u16,
     db: PathBuf,
@@ -371,6 +373,8 @@ pub async fn serve(
     name: String,
     key_file: Option<PathBuf>,
     seed: Demographics,
+    allow_hosts: Vec<String>,
+    auto_sync_hours: f64,
 ) -> Result<()> {
     // seed profile.json from the CLI demographics on first run; afterwards the
     // file is the editable source of truth.
@@ -381,11 +385,28 @@ pub async fn serve(
         .await
         .context("binding port")?;
     println!("open_oura dashboard running — open http://127.0.0.1:{port} in your browser");
+    for host in &allow_hosts {
+        println!("also answering for host {host} (e.g. behind `tailscale serve`)");
+    }
+    if auto_sync_hours > 0.0 {
+        match &key_file {
+            Some(key) => {
+                COLLECTOR.lock().unwrap().every_s = auto_sync_hours * 3600.0;
+                println!(
+                    "auto-sync: syncing the ring whenever the newest sync is {auto_sync_hours} h old"
+                );
+                tokio::spawn(auto_sync_loop(db.clone(), name.clone(), key.clone()));
+            }
+            None => eprintln!("auto-sync is off: it needs the ring's auth key (--key-file)"),
+        }
+    }
+    let allow_hosts: Arc<[String]> = allow_hosts.into();
     loop {
         let (sock, _) = listener.accept().await?;
         let (db, name, key_file) = (db.clone(), name.clone(), key_file.clone());
+        let allow_hosts = Arc::clone(&allow_hosts);
         tokio::spawn(async move {
-            let _ = handle(sock, port, db, tz, name, key_file).await;
+            let _ = handle(sock, port, &allow_hosts, db, tz, name, key_file).await;
         });
     }
 }
@@ -448,6 +469,18 @@ fn header<'a>(req: &'a str, name: &str) -> Option<&'a str> {
         let (k, v) = l.split_once(':')?;
         k.trim().eq_ignore_ascii_case(name).then(|| v.trim())
     })
+}
+
+/// DNS-rebind guard: accept `127.0.0.1:PORT` / `localhost:PORT`, plus any host the
+/// user opted into with `--allow-host`, on any port (e.g. the Mac's `tailscale serve`
+/// name: the proxy forwards the phone's own Host header). The listener stays
+/// loopback-only either way.
+fn host_allowed(host: Option<&str>, port: u16, allow_hosts: &[String]) -> bool {
+    let Some((name, host_port)) = host.map(|h| h.rsplit_once(':').unwrap_or((h, ""))) else {
+        return false;
+    };
+    ((name == "127.0.0.1" || name == "localhost") && host_port.parse::<u16>().ok() == Some(port))
+        || allow_hosts.iter().any(|a| a.eq_ignore_ascii_case(name))
 }
 
 async fn write_resp(sock: &mut TcpStream, status: &str, ctype: &str, body: &[u8]) -> Result<()> {
@@ -528,6 +561,7 @@ async fn read_request(sock: &mut TcpStream) -> Result<Vec<u8>> {
 async fn handle(
     mut sock: TcpStream,
     port: u16,
+    allow_hosts: &[String],
     db: PathBuf,
     tz: f64,
     name: String,
@@ -542,20 +576,25 @@ async fn handle(
     let query = target.split_once('?').map(|(_, q)| q).unwrap_or("");
     let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
 
-    // Loopback-only (DNS-rebind guard).
-    let host_ok = header(&req, "host")
-        .is_some_and(|h| h == format!("127.0.0.1:{port}") || h == format!("localhost:{port}"));
-    if !host_ok {
+    // DNS-rebind guard: loopback names, plus hosts opted into with --allow-host.
+    if !host_allowed(header(&req, "host"), port, allow_hosts) {
         return write_resp(&mut sock, "403 Forbidden", "text/plain", b"forbidden").await;
     }
-    // vendored SVG icons (Phosphor), served from disk
-    if path.starts_with("/icons/") && path.ends_with(".svg") && !path.contains("..") {
+    // vendored SVG icons (Phosphor) and the PNG app icons, served from disk
+    let icon_type = if path.ends_with(".svg") {
+        Some("image/svg+xml")
+    } else if path.ends_with(".png") {
+        Some("image/png")
+    } else {
+        None
+    };
+    if let Some(ctype) = icon_type.filter(|_| path.starts_with("/icons/") && !path.contains("..")) {
         if let Some(root) = repo_root() {
             if let Ok(bytes) = std::fs::read(
                 root.join("dashboard/web")
                     .join(path.trim_start_matches('/')),
             ) {
-                return write_resp(&mut sock, "200 OK", "image/svg+xml", &bytes).await;
+                return write_resp(&mut sock, "200 OK", ctype, &bytes).await;
             }
         }
         return write_resp(&mut sock, "404 Not Found", "text/plain", b"not found").await;
@@ -584,8 +623,7 @@ async fn handle(
         return write_resp(&mut sock, "403 Forbidden", "text/plain", b"forbidden").await;
     }
 
-    // A dashboard can own only one BLE operation at a time.
-    static BLE_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    // A dashboard can own only one BLE operation at a time (shared with auto-sync).
     let _ble_guard = if method == "POST"
         && matches!(path, "/api/sync" | "/api/live-hr" | "/api/feature")
     {
@@ -692,6 +730,21 @@ async fn handle(
                 &asset("blood.css", BLOOD_CSS),
             )
             .await
+        }
+        (_, "/manifest.webmanifest") => {
+            write_resp(
+                &mut sock,
+                "200 OK",
+                "application/manifest+json",
+                &asset("manifest.webmanifest", MANIFEST),
+            )
+            .await
+        }
+        ("GET", "/api/collector") => {
+            let last_sync = tokio::task::spawn_blocking(move || last_sync_unix(&db))
+                .await
+                .map_err(|e| anyhow!(e))?;
+            json_resp(&mut sock, &collector_status(last_sync)).await
         }
         ("GET", "/api/blood/report") => {
             let v = tokio::task::spawn_blocking(crate::blood::report)
@@ -886,10 +939,12 @@ async fn handle(
             }
         }
         ("POST", "/api/sync") => {
-            let res =
-                tokio::task::spawn_blocking(move || run_sync(&db, &name, key_file.as_deref()))
-                    .await
-                    .map_err(|e| anyhow!(e))?;
+            // someone is waiting on the button: rescan a couple of times on a miss
+            let res = tokio::task::spawn_blocking(move || {
+                run_sync(&db, &name, key_file.as_deref(), PAGE_SYNC_SCAN_RETRIES)
+            })
+            .await
+            .map_err(|e| anyhow!(e))?;
             let v = match res {
                 Ok(msg) => json!({ "ok": true, "message": msg }),
                 Err(e) => json!({ "ok": false, "message": e.to_string() }),
@@ -922,8 +977,9 @@ async fn handle(
 ///
 // BLE scanning on macOS is flaky: the ring advertises only periodically (and not at
 // all for a few seconds after a disconnect), so a single short scan often misses a
-// ring that is right there. We use a longer scan window and retry the transient
-// "no matching ring" miss a couple of times before giving up.
+// ring that is right there. We use a longer scan window and rescan after a "no
+// matching ring" miss up to `scan_retries` times. A link that drops mid-drain is
+// resumed right away (up to [`SYNC_RESUMES`] times): the ring is evidently in range.
 //
 // The child is bounded by `SYNC_ATTEMPT_TIMEOUT_SECS`: oura-link's scan loop makes
 // unbounded CoreBluetooth calls that can hang forever when the OS Bluetooth session
@@ -935,8 +991,12 @@ async fn handle(
 const SYNC_ATTEMPT_TIMEOUT_SECS: u64 = 180;
 /// How often to poll the sync child while waiting for it to exit.
 const SYNC_POLL_INTERVAL: Duration = Duration::from_millis(500);
-/// Total sync attempts per run_sync call (ScanMiss path).
-const SYNC_MAX_ATTEMPTS: usize = 3;
+/// Rescans after a scan miss when the page asks for a sync (3 attempts in all). The
+/// background collector passes 0: it tries again on its next round anyway.
+const PAGE_SYNC_SCAN_RETRIES: usize = 2;
+/// Resumes after mid-drain link drops, per sync. Each continues from the checkpointed
+/// cursor, so a big backlog keeps making progress over a flaky link.
+const SYNC_RESUMES: usize = 3;
 /// Consecutive wedged syncs after which we exit(75) (opt-in via OURA_DASH_SELF_RESTART)
 /// so the supervisor launchd restarts us with a fresh Bluetooth session.
 const WEDGED_RESTART_THRESHOLD: usize = 3;
@@ -951,6 +1011,9 @@ enum SyncFailure {
     Success,
     /// Transient scan miss ("no matching" / "not found" / "no device").
     ScanMiss,
+    /// The link dropped mid-drain. The cursor is checkpointed, so reconnecting at
+    /// once resumes where it stopped.
+    LinkLost,
     /// Child blew the 120 s hard bound: OS Bluetooth session is wedged.
     Wedged,
     /// Any other non-zero exit.
@@ -961,6 +1024,9 @@ enum SyncFailure {
 fn classify_sync_failure(stderr: &str) -> SyncFailure {
     let last_line = stderr.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or(stderr);
     let l = last_line.to_lowercase();
+    if l.contains("sync again to resume") {
+        return SyncFailure::LinkLost;
+    }
     if l.contains("no matching")
         || l.contains("not found")
         || l.contains("no device")
@@ -975,12 +1041,14 @@ fn classify_sync_failure(stderr: &str) -> SyncFailure {
     SyncFailure::Failed
 }
 
-/// Retry policy per outcome: ScanMiss gets the full 3 attempts, Wedged is retried at
-/// most once (a wedged OS session will not un-wedge by re-scanning), Failed never.
-/// `attempt` is 0-based.
-fn should_retry(outcome: SyncFailure, attempt: usize) -> bool {
+/// Retry policy per outcome: ScanMiss is rescanned `scan_retries` times, LinkLost is
+/// resumed up to [`SYNC_RESUMES`] times, Wedged is retried at most once (a wedged OS
+/// session will not un-wedge by re-scanning), Failed never. `attempt` is 0-based and
+/// counts link-loss resumes separately from the other attempts.
+fn should_retry(outcome: SyncFailure, attempt: usize, scan_retries: usize) -> bool {
     match outcome {
-        SyncFailure::ScanMiss => attempt < 2,
+        SyncFailure::ScanMiss => attempt < scan_retries,
+        SyncFailure::LinkLost => attempt < SYNC_RESUMES,
         SyncFailure::Wedged => attempt < 1,
         SyncFailure::Failed | SyncFailure::Success => false,
     }
@@ -1011,11 +1079,13 @@ fn drain_pipe<R: std::io::Read + Send + 'static>(pipe: R) -> std::thread::JoinHa
     })
 }
 
-fn run_sync(db: &Path, name: &str, key_file: Option<&Path>) -> Result<String> {
+fn run_sync(db: &Path, name: &str, key_file: Option<&Path>, scan_retries: usize) -> Result<String> {
     let exe = std::env::current_exe().context("locating oura binary")?;
-    let mut last = String::from("sync failed");
-    let mut last_outcome = SyncFailure::Failed;
-    for attempt in 0..SYNC_MAX_ATTEMPTS {
+    // set by every attempt; the loop only ends by returning or by `break` after one
+    let mut last: String;
+    let mut last_outcome: SyncFailure;
+    let (mut attempt, mut resumes) = (0, 0);
+    loop {
         let started = std::time::Instant::now();
         let mut c = Command::new(&exe);
         c.arg("--db")
@@ -1077,7 +1147,7 @@ fn run_sync(db: &Path, name: &str, key_file: Option<&Path>) -> Result<String> {
         };
         last_outcome = outcome;
         let elapsed = started.elapsed();
-        log_sync_diagnostic(attempt, outcome, elapsed, &stderr_text);
+        log_sync_diagnostic(attempt + resumes, outcome, elapsed, &stderr_text);
 
         if outcome == SyncFailure::Success {
             CONSECUTIVE_WEDGED.store(0, Ordering::Relaxed);
@@ -1097,7 +1167,14 @@ fn run_sync(db: &Path, name: &str, key_file: Option<&Path>) -> Result<String> {
                 .to_string()
         };
 
-        if !should_retry(outcome, attempt) {
+        let tries = if outcome == SyncFailure::LinkLost {
+            &mut resumes
+        } else {
+            &mut attempt
+        };
+        if should_retry(outcome, *tries, scan_retries) {
+            *tries += 1;
+        } else {
             break;
         }
         std::thread::sleep(Duration::from_secs(2));
@@ -1121,6 +1198,131 @@ fn run_sync(db: &Path, name: &str, key_file: Option<&Path>) -> Result<String> {
         CONSECUTIVE_WEDGED.store(0, Ordering::Relaxed);
     }
     Err(anyhow!("{last}"))
+}
+
+// ── background collector (`--auto-sync-hours`) ─────────────────────────────────
+
+/// A dashboard can own only one BLE operation at a time: the page's Sync, Live HR
+/// and feature toggles, and the background collector all take this gate.
+static BLE_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// How often the collector checks whether a sync is due. tokio's clock stops while
+/// the Mac sleeps, so comparing wall-clock times catches up within a tick of waking.
+const AUTO_SYNC_TICK: std::time::Duration = std::time::Duration::from_secs(60);
+/// Pause after a failed auto-sync (ring out of range, link dropped) before the next
+/// try. Each try scans for the ring, so this also bounds the Bluetooth duty cycle.
+const AUTO_SYNC_RETRY_S: f64 = 600.0;
+
+/// What the collector is doing, for `GET /api/collector`.
+struct Collector {
+    /// Sync once the newest sync is this old (seconds); 0 = auto-sync off.
+    every_s: f64,
+    syncing: bool,
+    last_attempt_unix: Option<f64>,
+    last_ok_unix: Option<f64>,
+    last_error: Option<String>,
+}
+
+static COLLECTOR: Mutex<Collector> = Mutex::new(Collector {
+    every_s: 0.0,
+    syncing: false,
+    last_attempt_unix: None,
+    last_ok_unix: None,
+    last_error: None,
+});
+
+fn unix_now() -> f64 {
+    SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64())
+}
+
+/// The newest sync recorded in the DB, from any source: the collector, the page's
+/// Sync button, or a CLI `oura sync`.
+fn last_sync_unix(db: &Path) -> Option<f64> {
+    let store = oura_store::storage::Store::open_read_only(db).ok()?;
+    let (_, _, _, _, _, _, last_sync, _) = store.device_info().ok().flatten()?;
+    (last_sync > 0).then_some(last_sync as f64)
+}
+
+/// When the collector should next try a sync (Unix seconds; 0 = now): once at
+/// startup, then once the newest good sync is `every_s` old — never sooner than
+/// [`AUTO_SYNC_RETRY_S`] after its own last try, and right then if that try failed
+/// (ring out of range, or a link drop that left a partial, checkpointed drain).
+fn collector_next(c: &Collector, db_last_sync: Option<f64>) -> f64 {
+    // A checkpointed partial drain also bumps the DB's sync time, so a fresh-looking
+    // DB may still hold a backlog: catch up once whenever the dashboard starts.
+    let Some(attempt) = c.last_attempt_unix else {
+        return 0.0;
+    };
+    let retry_at = attempt + AUTO_SYNC_RETRY_S;
+    if c.last_error.is_some() {
+        return retry_at;
+    }
+    // a sync that found nothing new leaves the DB's time alone; count it anyway
+    let last_ok = db_last_sync.into_iter().chain(c.last_ok_unix).reduce(f64::max);
+    last_ok.map_or(0.0, |t| t + c.every_s).max(retry_at)
+}
+
+/// Keep the DB fresh without a button press. Skips a tick while the page holds
+/// [`BLE_GATE`] (Sync, Live HR, a feature toggle) rather than queueing behind it.
+async fn auto_sync_loop(db: PathBuf, name: String, key_file: PathBuf) {
+    loop {
+        tokio::time::sleep(AUTO_SYNC_TICK).await;
+        let db_last_sync = {
+            let db = db.clone();
+            tokio::task::spawn_blocking(move || last_sync_unix(&db))
+                .await
+                .ok()
+                .flatten()
+        };
+        let now = unix_now();
+        if now < collector_next(&COLLECTOR.lock().unwrap(), db_last_sync) {
+            continue;
+        }
+        let Ok(_gate) = BLE_GATE.try_lock() else {
+            continue;
+        };
+        {
+            let mut c = COLLECTOR.lock().unwrap();
+            c.syncing = true;
+            c.last_attempt_unix = Some(now);
+        }
+        let (d, n, k) = (db.clone(), name.clone(), key_file.clone());
+        // one scan per try: nobody is waiting, and the next try is only minutes away
+        let res = tokio::task::spawn_blocking(move || run_sync(&d, &n, Some(&k), 0))
+            .await
+            .unwrap_or_else(|e| Err(anyhow!(e)));
+        let mut c = COLLECTOR.lock().unwrap();
+        c.syncing = false;
+        match res {
+            Ok(msg) => {
+                println!("auto-sync: {msg}");
+                c.last_ok_unix = Some(unix_now());
+                c.last_error = None;
+            }
+            Err(e) => {
+                println!("auto-sync failed: {e}");
+                c.last_error = Some(e.to_string());
+            }
+        }
+    }
+}
+
+/// `GET /api/collector`: the collector's state, plus the DB's newest sync so the
+/// page can reload once new data has landed (from any source).
+fn collector_status(db_last_sync: Option<f64>) -> Value {
+    let c = COLLECTOR.lock().unwrap();
+    let enabled = c.every_s > 0.0;
+    json!({
+        "enabled": enabled,
+        "every_hours": c.every_s / 3600.0,
+        "syncing": c.syncing,
+        "last_sync_unix": db_last_sync,
+        "last_attempt_unix": c.last_attempt_unix,
+        "last_error": c.last_error,
+        "next_unix": enabled.then(|| collector_next(&c, db_last_sync)),
+    })
 }
 
 /// How long one dashboard live heart-rate session streams (the page can stop it early).
@@ -1468,18 +1670,77 @@ mod tests {
             classify_sync_failure("Error: authentication failed"),
             SyncFailure::Failed
         );
+        assert_eq!(
+            classify_sync_failure(
+                "Error: protocol error: protocol error: event batch ended without a summary \
+                 packet (184 packet(s) received) — BLE link lost mid-batch? cursor 11474272 \
+                 is checkpointed; reconnect and sync again to resume"
+            ),
+            SyncFailure::LinkLost
+        );
     }
+
+    #[test]
+    fn host_guard_accepts_loopback_and_opted_in_hosts_only() {
+        let tailnet = ["mac.tail1234.ts.net".to_string()];
+        assert!(host_allowed(Some("127.0.0.1:8090"), 8090, &[]));
+        assert!(host_allowed(Some("localhost:8090"), 8090, &[]));
+        // another local port, or no Host at all
+        assert!(!host_allowed(Some("localhost:8091"), 8090, &tailnet));
+        assert!(!host_allowed(None, 8090, &tailnet));
+        // DNS rebinding: an attacker's name that resolves to 127.0.0.1
+        assert!(!host_allowed(Some("evil.example:8090"), 8090, &tailnet));
+        assert!(!host_allowed(Some("mac.tail1234.ts.net.evil.example"), 8090, &tailnet));
+        // `tailscale serve` forwards the phone's Host, with the proxy's HTTPS port
+        assert!(host_allowed(Some("mac.tail1234.ts.net:8447"), 8090, &tailnet));
+        assert!(host_allowed(Some("MAC.tail1234.ts.net"), 8090, &tailnet));
+        assert!(!host_allowed(Some("mac.tail1234.ts.net:8447"), 8090, &[]));
+    }
+
+    #[test]
+    fn auto_sync_waits_until_stale_and_retries_failures_sooner() {
+        let h = 3600.0;
+        let state = |attempt: Option<f64>, ok: Option<f64>, error: Option<&str>| Collector {
+            every_s: 2.0 * h,
+            syncing: false,
+            last_attempt_unix: attempt,
+            last_ok_unix: ok,
+            last_error: error.map(str::to_string),
+        };
+        // first tick after startup: catch up even if the DB looks fresh
+        assert_eq!(collector_next(&state(None, None, None), Some(10.0 * h)), 0.0);
+        // after a good sync, wait until the data is 2 h old ...
+        let synced = state(Some(13.0 * h), Some(13.0 * h + 40.0), None);
+        assert_eq!(collector_next(&synced, Some(13.0 * h + 40.0)), 15.0 * h + 40.0);
+        // ... counting a later sync from anywhere (the page's button, the CLI)
+        assert_eq!(collector_next(&synced, Some(14.0 * h)), 16.0 * h);
+        // and its own success, even when the sync found nothing new to record
+        assert_eq!(collector_next(&synced, Some(10.0 * h)), 15.0 * h + 40.0);
+        // ring out of range: try again 10 min after the miss, not on every tick
+        let missed = state(Some(13.0 * h), None, Some("no matching Oura ring found"));
+        assert_eq!(collector_next(&missed, Some(10.0 * h)), 13.0 * h + AUTO_SYNC_RETRY_S);
+        // link lost after a checkpoint bumped the DB's sync time: resume in 10 min,
+        // not after another 2 h
+        let dropped = state(Some(13.0 * h), None, Some("reconnect and sync again to resume"));
+        assert_eq!(collector_next(&dropped, Some(13.0 * h + 30.0)), 13.0 * h + AUTO_SYNC_RETRY_S);
+    }
+
     #[test]
     fn sync_retry_policy() {
-        // ScanMiss retries for the full 3 attempts (0-based attempt < 2).
-        assert!(should_retry(SyncFailure::ScanMiss, 0));
-        assert!(should_retry(SyncFailure::ScanMiss, 1));
-        assert!(!should_retry(SyncFailure::ScanMiss, 2));
+        // ScanMiss retries for the full 3 attempts (0-based attempt < 2) on a page sync.
+        assert!(should_retry(SyncFailure::ScanMiss, 0, PAGE_SYNC_SCAN_RETRIES));
+        assert!(should_retry(SyncFailure::ScanMiss, 1, PAGE_SYNC_SCAN_RETRIES));
+        assert!(!should_retry(SyncFailure::ScanMiss, 2, PAGE_SYNC_SCAN_RETRIES));
+        // The background collector doesn't rescan: its next round comes soon enough.
+        assert!(!should_retry(SyncFailure::ScanMiss, 0, 0));
+        // A dropped link resumes from the checkpoint a few times per sync.
+        assert!(should_retry(SyncFailure::LinkLost, SYNC_RESUMES - 1, 0));
+        assert!(!should_retry(SyncFailure::LinkLost, SYNC_RESUMES, 0));
         // Wedged is retried at most once.
-        assert!(should_retry(SyncFailure::Wedged, 0));
-        assert!(!should_retry(SyncFailure::Wedged, 1));
+        assert!(should_retry(SyncFailure::Wedged, 0, PAGE_SYNC_SCAN_RETRIES));
+        assert!(!should_retry(SyncFailure::Wedged, 1, PAGE_SYNC_SCAN_RETRIES));
         // Failed and Success never retry.
-        assert!(!should_retry(SyncFailure::Failed, 0));
-        assert!(!should_retry(SyncFailure::Success, 0));
+        assert!(!should_retry(SyncFailure::Failed, 0, PAGE_SYNC_SCAN_RETRIES));
+        assert!(!should_retry(SyncFailure::Success, 0, PAGE_SYNC_SCAN_RETRIES));
     }
 }

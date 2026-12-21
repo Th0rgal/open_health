@@ -1594,6 +1594,10 @@ function renderDevice(d) {
   stats.append(stat("History", num(dev.days_of_data), " days"));
   stats.append(stat("Events", (dev.raw_events ?? dev.total_events ?? 0).toLocaleString()));
   box.append(stats);
+  const note = el("p", "dh-note");
+  note.id = "collector-note";
+  note.textContent = collectorLine(COLLECTOR);
+  box.append(note);
   const battery = batteryChart(dev.battery_history || []);
   if (battery) box.append(battery);
 
@@ -2088,6 +2092,7 @@ function syncHint(msg) {
 async function doSync() {
   const btn = $("sync-btn");
   if (btn.classList.contains("syncing")) return;
+  MANUAL_SYNC = true;
   btn.classList.add("syncing");
   $("sync-label").textContent = "Syncing";
   btn.title = "Connecting to the ring over Bluetooth…";
@@ -2106,7 +2111,84 @@ async function doSync() {
     toast("Couldn't reach the local dashboard server.", "error");
   }
   btn.classList.remove("syncing");
+  MANUAL_SYNC = false;
   setTimeout(() => { $("sync-label").textContent = "Sync"; btn.title = "Sync the ring over Bluetooth"; }, 3000);
+}
+
+// ── background auto-sync (`oura dashboard --auto-sync-hours`) ─────────────
+// The server syncs the ring by itself. Poll its status to spin the Sync button
+// while it works, and reload once new data has landed (from any source).
+let COLLECTOR = null;
+let SEEN_SYNC = null; // device.synced_unix of the data on screen
+let MANUAL_SYNC = false;
+let AUTO_SPIN = false; // the Sync button is spinning for a background sync
+let COLLECTOR_TIMER = 0;
+
+async function pollCollector() {
+  let c = null;
+  try {
+    c = await (await fetch("/api/collector")).json();
+  } catch (e) {
+    // server restarting (or too old for auto-sync): keep what is on screen
+  }
+  if (c) {
+    COLLECTOR = c;
+    renderCollector();
+    if (SEEN_SYNC != null && c.last_sync_unix > SEEN_SYNC) {
+      SEEN_SYNC = c.last_sync_unix; // reload once, not on every poll while it builds
+      load();
+    }
+  }
+  // poll briskly while a sync runs, so its data shows up as soon as it lands
+  clearTimeout(COLLECTOR_TIMER);
+  COLLECTOR_TIMER = setTimeout(pollCollector, c && c.syncing ? 5000 : 60000);
+}
+
+function renderCollector() {
+  const c = COLLECTOR;
+  const spin = !!(c && c.syncing);
+  if (spin !== AUTO_SPIN && !MANUAL_SYNC) {
+    AUTO_SPIN = spin;
+    const btn = $("sync-btn");
+    btn.classList.toggle("syncing", spin);
+    $("sync-label").textContent = spin ? "Syncing" : "Sync";
+    btn.title = spin ? "Syncing with the ring in the background…" : "Sync the ring over Bluetooth";
+  }
+  const note = $("collector-note");
+  if (note) note.textContent = collectorLine(c);
+}
+
+// "in 8 min" / "1 h 5 min ago"
+function relTime(unix) {
+  const s = unix - Date.now() / 1000;
+  const m = Math.round(Math.abs(s) / 60);
+  if (m < 1) return s > 0 ? "in under a minute" : "just now";
+  const span = m < 60 ? `${m} min` : `${Math.floor(m / 60)} h${m % 60 ? ` ${m % 60} min` : ""}`;
+  return s > 0 ? `in ${span}` : `${span} ago`;
+}
+
+function collectorError(msg) {
+  if (/sync again to resume|link lost/i.test(msg)) return "the connection dropped (the next try resumes where it stopped)";
+  if (/no matching|not found|no device|no ring/i.test(msg)) return "ring not in range";
+  if (/timed out|timeout/i.test(msg)) return "Bluetooth timed out";
+  if (/key|auth|unauthor/i.test(msg)) return "the ring rejected the auth key";
+  return msg;
+}
+
+// one line for the Device & data health panel
+function collectorLine(c) {
+  if (!c) return "";
+  if (!c.enabled) return "Auto-sync is off. Start the dashboard with --auto-sync-hours 2 to sync in the background.";
+  if (c.syncing) return "Auto-sync: syncing with the ring now…";
+  const mins = Math.round(c.every_hours * 60);
+  const every = mins % 60 ? `every ${mins} min` : mins === 60 ? "every hour" : `every ${mins / 60} h`;
+  let line = `Auto-sync ${every} while the ring is within Bluetooth range.`;
+  if (c.last_error && c.last_attempt_unix) line += ` Last try ${relTime(c.last_attempt_unix)}: ${collectorError(c.last_error)}.`;
+  if (c.next_unix != null) {
+    const due = c.next_unix * 1000 <= Date.now() + 60000;
+    line += ` Next ${c.last_error ? "try" : "sync"} ${due ? "within a minute" : relTime(c.next_unix)}.`;
+  }
+  return line;
 }
 
 // ── live heart rate ─────────────────────────────────────────
@@ -2215,6 +2297,7 @@ async function load() {
   CURRENT_PROFILE = d.profile || null;
   CURRENT_TZ = d.tz || 0;
   LAST_DEVICE_SERIAL = d.device && d.device.serial;
+  if (d.device && d.device.synced_unix != null) SEEN_SYNC = Math.max(SEEN_SYNC ?? 0, d.device.synced_unix);
   $("digest").classList.remove("skeleton", "skeleton-text");
   $("digest").classList.add("reveal");
   $("digest").innerHTML = (d.digest || "").replace(/([+-]?\d[\d.]*\s?(?:%|bpm|ms|m\/s))/g, '<span class="metric">$1</span>');
@@ -2239,6 +2322,11 @@ $("profile-btn").addEventListener("click", openProfile);
 $("profile-form").addEventListener("submit", saveProfile);
 $("profile-cancel").addEventListener("click", () => $("profile-dialog").close());
 load();
+pollCollector();
+// back on the page (or the home-screen app reopened): catch up at once
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") pollCollector();
+});
 
 // ── research export: raw CSVs for a window, built by oura-summary::research_export ──
 (function researchExport() {

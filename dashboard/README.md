@@ -16,6 +16,30 @@ oura dashboard --tz-offset 1 --age 30 --sex M --height 1.78 --weight 75
 
 Default port `8090`; loopback-only.
 
+### Background sync, and the dashboard on your phone
+
+```bash
+oura dashboard --auto-sync-hours 2 --allow-host my-mac.tail1234.ts.net
+tailscale serve --bg --https=8447 http://127.0.0.1:8090   # tailnet-only, not Funnel
+```
+
+- `--auto-sync-hours H` makes the dashboard the collector: it syncs the ring once at
+  startup, then whenever the newest sync is `H` hours old, and while the ring is out
+  of range it tries again every 10 minutes. It needs the auth key, and it shares one
+  Bluetooth gate with the page's Sync, Live HR and capability toggles, so they never
+  compete for the ring. The Device & data health panel shows its status, and the
+  page reloads when new data lands.
+- `--allow-host NAME` lets the Host-header guard accept that name (on any port), so
+  a reverse proxy such as `tailscale serve` can show the page on your own devices.
+  The server itself still listens on 127.0.0.1 only. Keep the proxy private: the
+  page can read and replace the ring's auth key.
+- On an iPhone, open the `https://…ts.net:8447` URL in Safari, then Share → Add to
+  Home Screen. It opens full-screen like an app (web manifest + touch icon).
+- macOS attributes Bluetooth access to the app that started the CLI: a terminal
+  asks once, then keeps the permission. A LaunchAgent has no such app, and on
+  macOS 27 its scans fail; there, start the dashboard from a terminal (for example
+  a `.command` file added to Login Items).
+
 ## Enable Oura's models on desktop
 
 Without the private model files the dashboard still works — each night falls back to
@@ -96,9 +120,10 @@ actual state. It's best-effort — a failed read never fails the sync.
   baselines + deltas, per-day movement profile + active calories, the
   device/data-health panel, and the one-line digest. It serves the page plus a small
   JSON API: `GET /api/summary`, `GET/POST /api/profile`, `POST /api/sync`,
-  `POST /api/feature` (toggle a capability), and `GET/POST /api/ring-key`. Mutating
-  endpoints require a same-origin `X-Oura-Dash` header (CSRF guard) and the server is
-  loopback-only with a Host-header check.
+  `GET /api/collector` (auto-sync status), `POST /api/feature` (toggle a capability),
+  and `GET/POST /api/ring-key`. Mutating endpoints require a same-origin
+  `X-Oura-Dash` header (CSRF guard) and the server is loopback-only with a
+  Host-header check (plus any `--allow-host` names).
 - **The AI models run via the Python runners**, shelled out exactly like
   `oura sessions`: the sleep hypnogram (`run_sleep_model.py`), activity sessions
   (`run_activity_model.py`), and cardiovascular age (`run_cva_model.py`). Each is

@@ -3014,6 +3014,7 @@ pub fn build_summary(
         "mac": dev.as_ref().map(|d| d.4.clone()).filter(|s| !s.is_empty()),
         "synced": synced_unix.map(|s| date_label(s, tz)),
         "synced_hm": synced_unix.map(|s| hm(s, tz)),
+        "synced_unix": synced_unix,
         "fresh_hours": synced_unix.map(|s| ((now - s) / 3600.0 * 10.0).round() / 10.0),
         "days_of_data": history_stats.elapsed_days,
         "elapsed_days": history_stats.elapsed_days,
