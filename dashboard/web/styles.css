@@ -685,6 +685,8 @@ body.page-open { overflow: hidden; }
 .dh-stat .k { font-size: 11px; color: var(--faint); letter-spacing: 0.06em; text-transform: uppercase; }
 .dh-stat .v { font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 22px; font-weight: 540; letter-spacing: -0.02em; margin-top: 2px; }
 .dh-stat .v .u { font-size: 12px; color: var(--faint); margin-left: 3px; }
+.dh-note { grid-column: 1 / -1; margin: -10px 0 0; font-size: 12.5px; line-height: 1.5; color: var(--muted); }
+.dh-note:empty { display: none; }
 
 .subhead { font-size: 11px; color: var(--faint); letter-spacing: 0.06em; text-transform: uppercase; margin: 0 0 11px; }
 

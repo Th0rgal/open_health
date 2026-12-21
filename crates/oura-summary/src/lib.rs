@@ -1562,15 +1562,12 @@ fn normalize_bed_periods(
         merged
     };
 
-    // Where the ring staged a sleep, that sleep's start is a wall the extension below
-    // must not climb over: a 15-minute declared bedtime followed by 3 hours of
-    // "extension" would otherwise swallow the real night that begins after it, and
-    // report an evening on the sofa as time in bed.
-    let staged_starts: Vec<i64> = periods
-        .iter()
-        .filter(|bed| bed.staged)
-        .map(|bed| bed.start_ds)
-        .collect();
+    // Any later declared bedtime start is a wall the extension below must not climb
+    // over. A brief wake shorter than MAX_BED_BREAK_DS was already rejoined above, so
+    // a remaining later start is a separate sleep — not a continuation of this one.
+    // Without this, an evening nap followed (hours later) by the real night becomes one
+    // 15-hour "night" on rings that report no sleep_state, like the Ring 4.
+    let later_starts: Vec<i64> = periods.iter().map(|bed| bed.start_ds).collect();
 
     let mut periods = merge_adjacent(periods);
     for period in &mut periods {
@@ -1579,7 +1576,7 @@ fn normalize_bed_periods(
         }
         let original_end = period.end_ds;
         let end_unix = unix_s_at(original_end, period.captured_unix);
-        let wall = staged_starts
+        let wall = later_starts
             .iter()
             .copied()
             .filter(|start| *start > original_end)
@@ -1635,7 +1632,10 @@ fn normalize_bed_periods(
             );
         }
     }
-    merge_adjacent(periods)
+    // Do not merge again after extension: adjacent sleeps were already rejoined above,
+    // and an extension that reached a later declared start must not silently undo that
+    // boundary (the Ring 4 nap-plus-night case).
+    periods
 }
 
 /// Mean HR / HRV within each sleep stage, mapping each timestamped sample to the
@@ -3014,6 +3014,7 @@ pub fn build_summary(
         "mac": dev.as_ref().map(|d| d.4.clone()).filter(|s| !s.is_empty()),
         "synced": synced_unix.map(|s| date_label(s, tz)),
         "synced_hm": synced_unix.map(|s| hm(s, tz)),
+        "synced_unix": synced_unix,
         "fresh_hours": synced_unix.map(|s| ((now - s) / 3600.0 * 10.0).round() / 10.0),
         "days_of_data": history_stats.elapsed_days,
         "elapsed_days": history_stats.elapsed_days,
@@ -3539,6 +3540,30 @@ mod tests {
             "night ended {} min late",
             (got[0].end_ds - end) / minute
         );
+    }
+
+    #[test]
+    fn later_bedtime_starts_are_walls_not_more_sleep() {
+        let minute = 60 * 10;
+        // Observed Ring 4: three short evening sleeps, then the real night 86 min later.
+        // The ring reports no sleep_state, so resting sensor packets continue through
+        // the gaps. The extension must stop at the next declared start instead of
+        // merging everything into one 13-hour "night".
+        let periods = vec![
+            bed(0, 15 * minute),
+            bed(64 * minute, 80 * minute),
+            bed(130 * minute, 145 * minute),
+            bed(231 * minute, 800 * minute),
+        ];
+        let support: Vec<(i64, i64)> = (0..=800)
+            .step_by(5)
+            .map(|m| (m * minute, 1))
+            .collect();
+        let got = normalize_bed_periods(periods, &support, &[], &[], |ds, _| ds as f64 / 10.0);
+        assert_eq!(got.len(), 2, "naps merged into the night: {got:?}");
+        assert_eq!(got[1].start_ds, 231 * minute);
+        assert_eq!(got[1].end_ds, 800 * minute);
+        assert!(got[0].end_ds <= 231 * minute);
     }
 
     #[test]
