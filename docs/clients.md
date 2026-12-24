@@ -74,7 +74,9 @@ on the morning of `D` — the night whose **wake date** is `D`, not whose onset 
 This lives in `wakeYmd()` (web `app.js`), `Summary.wakeYmd` (iOS `Models.swift`) and
 `Summary.wakeYmd` (Android `data/Models.kt`); keep the three in lockstep — the Android side has
 JVM tests for it in `app/src/test/.../DayPairingTest.kt`. `nightForDay`/`night(forDay:)` pick the
-longest in-bed night for a morning so a nap doesn't shadow the real sleep.
+longest in-bed night for a morning so a nap doesn't shadow the real sleep, and only count a
+sleep of at least 3 h (`MAIN_SLEEP_H` / `Summary.mainSleepHours` / `Summary.MAIN_SLEEP_H`): a
+day with only naps has no night.
 
 ## Where the clients diverge
 

@@ -250,10 +250,13 @@ data class Summary(
 
     /**
      * The primary sleep you woke from on the morning of [day] — the longest in-bed night
-     * wins over same-morning naps. Falls back to a MM-DD match for older data lacking ymd.
+     * wins over same-morning naps. A day with only naps has no night: the longest doze on
+     * the evening after a night the ring missed is not that night. Falls back to a MM-DD
+     * match for older data lacking ymd. Kept identical to the web dashboard's nightForDay()
+     * and the iOS app's night(forDay:).
      */
     fun nightForDay(day: String): NightRow? {
-        val cands = nights.filter { wakeYmd(it) == day }
+        val cands = nights.filter { wakeYmd(it) == day && (it.inBedH ?: 0.0) >= MAIN_SLEEP_H }
         cands.maxByOrNull { it.inBedH ?: 0.0 }?.let { return it }
         val suffix = day.takeLast(5)
         return nights.firstOrNull { it.ymd == null && (it.date ?: "").endsWith(suffix) }
@@ -278,6 +281,10 @@ data class Summary(
 
     companion object {
         internal val YMD: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd")
+
+        /** A sleep this long is a night; anything shorter is a nap or an evening doze.
+         *  Same as the web dashboard's MAIN_SLEEP_H and iOS `Summary.mainSleepHours`. */
+        const val MAIN_SLEEP_H: Double = 3.0
     }
 }
 
@@ -359,14 +366,14 @@ fun Summary.wakingActivityTimeline(
     nowDay: String = LocalDate.now().format(Summary.YMD),
     nowTime: LocalTime = LocalTime.now(),
 ): WakingActivityTimeline {
-    val recentMainSleeps = nights.filter { (it.inBedH ?: 0.0) >= 3.0 }.take(14)
+    val recentMainSleeps = nights.filter { (it.inBedH ?: 0.0) >= Summary.MAIN_SLEEP_H }.take(14)
     val wake = nightForDay(day)?.end?.let(::clockHour)
         ?: median(recentMainSleeps.mapNotNull { it.end?.let(::clockHour) })
         ?: 6.0
 
     // Prefer the sleep that actually started after this waking day. On a current day it
     // does not exist yet, so use the recent median main-sleep onset.
-    val sameDaySleeps = nights.filter { it.ymd == day && (it.inBedH ?: 0.0) >= 3.0 }
+    val sameDaySleeps = nights.filter { it.ymd == day && (it.inBedH ?: 0.0) >= Summary.MAIN_SLEEP_H }
     val observedBed = sameDaySleeps.maxByOrNull { it.inBedH ?: 0.0 }
         ?.start?.let(::clockHour)?.let { hourAfterWake(it, wake) }
     val estimatedBed = median(
