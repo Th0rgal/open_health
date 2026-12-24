@@ -75,12 +75,15 @@ enum NssaInputs {
                         unixMs: (Int64, Int64) -> Int64,
                         correct: ([(Int64, Int, Int)]) -> [(Int64, Int, Int, Int)] = IbiCorrection.correct) -> Inputs {
         let startMs = unixMs(startDs, capturedUnix), endMs = unixMs(endDs, capturedUnix)
+        // The bedtime's own ms per ds, not 100: the RingClock spreads time a slow ring
+        // clock lost across the night, and a fixed rate dropped its second half.
+        let msPerDs = endDs > startDs ? Double(endMs - startMs) / Double(endDs - startDs) : 100
         var acmEvents: [(Int64, [Float])] = [], tempEvents: [(Int64, [UInt8]?)] = []
         var ibiEvents: [(Int64, [Int], [Int])] = []
         for r in rows where r.tag == tagAcm || r.tag == tagIbi || r.tag == tagTemp {
             guard startDs - 6000 <= r.ds, r.ds <= endDs + 6000 else { continue }
             let eventMs = unixMs(r.ds, r.cu)
-            if abs(eventMs - (startMs + (r.ds - startDs) * 100)) > 300_000 { continue }
+            if abs(Double(eventMs - startMs) - Double(r.ds - startDs) * msPerDs) > 300_000 { continue }
             guard startMs <= eventMs, eventMs <= endMs else { continue }
             if r.tag == tagAcm {
                 if let s = decodeAcmPeriod(r.body) { acmEvents.append((eventMs, s)) }
