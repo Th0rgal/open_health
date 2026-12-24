@@ -6,6 +6,7 @@ the 12-column step-motion series produced by steps_motion_decoder. Those details
 are essential: omitting or misordering gait can turn a hike into cycling.
 """
 import argparse
+import bisect
 import datetime
 import json
 import os
@@ -16,9 +17,10 @@ from pathlib import Path
 
 import torch
 
-from _common import resolve_db, resolve_models_dir
+from _common import model_fingerprint, resolve_db, resolve_models_dir
 from activity_features import decoder_to_aad, unpack_real_step
-from epoch_time import build_epochs, clock_events_relation, is_dated, make_unix_s
+from epoch_time import build_epochs, clock_rows, is_dated, make_unix_s
+from result_cache import MISS, ResultCache, digest
 
 warnings.filterwarnings("ignore", message=".*searchsorted.*")
 
@@ -27,6 +29,10 @@ MODEL_NAME = "automatic_activity_detection_3_1_11.pt"
 MODEL = resolve_models_dir(REPO, MODEL_NAME) / MODEL_NAME
 STEP_MODEL = MODEL.parent / "steps_motion_decoder_2_0_0.pt"
 MODEL_VERSION = "3.1.11"
+# The ring events the model reads: MET minutes, motion, temperature, heart rate.
+SIGNAL_TAGS = (0x50, 0x47, 0x46, 0x80)
+# Bump when run_day's inputs or its session format change.
+CACHE_VERSION = 1
 
 BEHAVIOR = {
     -1: "nothing", 0: "<empty>", 1: "badminton", 2: "boxing", 3: "crossCountrySkiing",
@@ -138,6 +144,7 @@ def decode_stepmotion(db, unix_seconds, enabled, epochs):
               "running without gait features, expect fewer and differently labelled sessions",
               file=sys.stderr)
         return []
+    # (the step-motion packets are read on their own here, so clock_rows needn't carry them)
     packets = db.execute(
         "SELECT ring_timestamp, tag, body, captured_unix FROM events "
         "WHERE tag IN (126,127) AND body IS NOT NULL ORDER BY captured_unix,id"
@@ -171,12 +178,26 @@ def decode_stepmotion(db, unix_seconds, enabled, epochs):
                   for ts, values in zip(out_ts.flatten().tolist(), out_data.tolist()))
 
 
-def run_day(model, day, day_start_min, signals, steps, args):
+class Series:
+    """`(minute, values)` rows sorted by minute (stable, so a resent minute keeps its
+    arrival order), sliced per day by bisection — filtering the whole history once per
+    day made the day loop quadratic in its length."""
+
+    def __init__(self, rows, presorted=False):
+        self.rows = rows if presorted else sorted(rows, key=lambda row: row[0])
+        self.minutes = [row[0] for row in self.rows]
+
+    def day(self, start, end):
+        lo = bisect.bisect_left(self.minutes, start)
+        hi = bisect.bisect_left(self.minutes, end)
+        return [[t - start] + values for t, values in self.rows[lo:hi]]
+
+
+def run_day(model, day, day_start_min, signals, steps, args, cache=None):
     day_end_min = day_start_min + 24 * 60
 
     def select(name):
-        return sorted(([t - day_start_min] + values for t, values in signals[name]
-                       if day_start_min <= t < day_end_min), key=lambda row: row[0])
+        return signals[name].day(day_start_min, day_end_min)
 
     # The ring may resend a MET minute; Android's Realm series has one value per timestamp.
     met_by_minute = {round(row[0]): row for row in select("met")}
@@ -184,8 +205,7 @@ def run_day(model, day, day_start_min, signals, steps, args):
     if not met:
         return []
     motion, temperature, heart_rate = select("motion"), select("temperature"), select("heart_rate")
-    step_rows = [[t - day_start_min] + values for t, values in steps
-                 if day_start_min <= t < day_end_min]
+    step_rows = steps.day(day_start_min, day_end_min)
     if model_would_reject(met, motion, temperature, heart_rate, step_rows):
         return []
     lo, hi = met[0][0], met[-1][0]
@@ -193,10 +213,30 @@ def run_day(model, day, day_start_min, signals, steps, args):
 
     context = torch.tensor([day.year, day.month, day.day, day.weekday()], dtype=torch.float32)
     user = torch.tensor(args.user_vector + [float("nan")] * 10, dtype=torch.float32)
+    inputs = (context, user, tensor(met, 2), tensor(step_rows, 12), tensor(motion, 9, (lo, hi)),
+              tensor(temperature, 2, (lo, hi)), tensor(heart_rate, 2, (lo, hi)))
+    # Same inputs, same model → same sessions: a past day is only re-run when its data
+    # (or its dating, or the model) changed.
+    key = digest(CACHE_VERSION, model_fingerprint(MODEL), str(day), args.threshold,
+                 args.min_duration, *inputs) if cache is not None else None
+    if key is not None:
+        hit = cache.get(key)
+        if hit is not MISS:
+            return hit
+    net = model.load()  # outside the try: a missing/corrupt model file is not a verdict on the day
+    try:
+        sessions = day_sessions(net, day, inputs, args)
+    except (torch.jit.Error, RuntimeError):
+        sessions = None  # the model rejected the day: cached too, it would again
+    if key is not None:
+        cache.put(key, sessions)
+    return sessions
+
+
+def day_sessions(model, day, inputs, args):
     with torch.no_grad():
         workouts, _, _ = model(
-            context, user, tensor(met, 2), tensor(step_rows, 12), tensor(motion, 9, (lo, hi)),
-            tensor(temperature, 2, (lo, hi)), tensor(heart_rate, 2, (lo, hi)), None, None,
+            *inputs, None, None,
             torch.tensor(args.threshold), torch.tensor(args.min_duration), torch.tensor(0.0),
         )
 
@@ -215,17 +255,26 @@ def run_day(model, day, day_start_min, signals, steps, args):
     return sessions
 
 
+class LazyModel:
+    def __init__(self, path):
+        self.path, self._model = path, None
+
+    def load(self):
+        if self._model is None:
+            try:
+                self._model = torch.jit.load(str(self.path), map_location="cpu").eval()
+            except Exception as error:  # not a RuntimeError: it must not read as "day rejected"
+                raise SystemExit(f"error: cannot load {self.path}: {error}") from error
+        return self._model
+
+
 def main():
     args = parse_args()
     db_path = resolve_db(args.db, REPO)
     if not MODEL.exists():
         sys.exit(f"error: model not found: {MODEL}")
     db = sqlite3.connect(str(db_path))
-    rel = clock_events_relation(db)
-    rows = db.execute(
-        f"SELECT ring_timestamp,tag,decoded_json,captured_unix FROM {rel} "
-        "WHERE decoded_json IS NOT NULL ORDER BY captured_unix,id"
-    ).fetchall()
+    rows = clock_rows(db, SIGNAL_TAGS)
     if not rows:
         sys.exit(f"error: no decoded events in {db_path}")
     epochs = build_epochs(rows)
@@ -233,6 +282,8 @@ def main():
     signals = {name: [] for name in ("met", "motion", "temperature", "heart_rate")}
     scale = float(os.environ.get("ACM_SCALE", "1"))
     for ds, tag, payload, captured in rows:
+        if tag not in SIGNAL_TAGS:
+            continue  # no other event feeds the model; their JSON wasn't even fetched
         try:
             value = json.loads(payload)
         except Exception:
@@ -260,7 +311,7 @@ def main():
     if not signals["met"]:
         sys.exit("no MET events in DB — cannot run activity model")
 
-    steps = decode_stepmotion(db, unix_seconds, not args.no_stepmotion, epochs)
+    steps = Series(decode_stepmotion(db, unix_seconds, not args.no_stepmotion, epochs), presorted=True)
     # Demographics from profile.json next to the DB (what the iOS app and the CVA
     # runner use); the model takes [age, sex(M=1), height_m, weight_kg].
     profile = {}
@@ -275,16 +326,28 @@ def main():
                     for t, _ in signals["met"]})
     if args.date:
         dates = [datetime.date.fromisoformat(args.date)]
-    model = torch.jit.load(str(MODEL), map_location="cpu").eval()
+    signals = {name: Series(rows) for name, rows in signals.items()}
+    # Loaded on the first day the cache can't answer: an all-hit run never pays for it.
+    model = LazyModel(MODEL)
+    cache = ResultCache(db_path, "activity", CACHE_VERSION)
     sessions = []
     for day in dates:
         utc_midnight = datetime.datetime.combine(day, datetime.time()) - datetime.timedelta(minutes=offset_minutes)
         day_start_min = utc_midnight.replace(tzinfo=datetime.timezone.utc).timestamp() / 60
         try:
-            sessions.extend(run_day(model, day, day_start_min, signals, steps, args))
+            day_result = run_day(model, day, day_start_min, signals, steps, args, cache)
         except (torch.jit.Error, RuntimeError) as error:
+            day_result = None
             if args.verbose:
-                print(f"{day}: model rejected incomplete day ({error})", file=sys.stderr)
+                print(f"{day}: {error}", file=sys.stderr)
+        if day_result is None:
+            if args.verbose:
+                print(f"{day}: model rejected incomplete day", file=sys.stderr)
+            continue
+        sessions.extend(day_result)
+    cache.save()
+    if args.verbose:
+        print(f"day cache: {cache.hits} hit, {cache.misses} computed", file=sys.stderr)
     result = {"model": MODEL_VERSION, "pipeline": "android-parity", "sessions": sessions}
     if args.json:
         print(json.dumps(result, indent=2))

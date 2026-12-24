@@ -1,4 +1,7 @@
+import random
 import unittest
+
+import epoch_time
 
 from epoch_time import build_epochs, is_dated, latest_unix, make_unix_s
 
@@ -98,6 +101,45 @@ class RingClockTests(unittest.TestCase):
         self.assertIsNone(resolve(5000, 1700100000))
         self.assertEqual(resolve(1500, 1700100000), 1700000050)
         self.assertEqual(resolve(9000, 1700100000), 1700099900)
+
+
+class IndexedLookupTests(unittest.TestCase):
+    """The bisecting lookups must answer exactly as the plain scans they replace."""
+
+    def test_nearest_matches_min_including_ties(self):
+        rng = random.Random(7)
+        for _ in range(2000):
+            # small ds range → plenty of duplicate ds and equidistant pairs
+            anchors = [(rng.randrange(0, 60), rng.randrange(0, 5)) for _ in range(rng.randrange(1, 12))]
+            ds = rng.randrange(-10, 70)
+            self.assertEqual(epoch_time._nearest(anchors, ds),
+                             min(anchors, key=lambda a: abs(a[0] - ds)), (anchors, ds))
+
+    def test_active_anchors_and_bracket_match_scans(self):
+        rng = random.Random(11)
+        for _ in range(2000):
+            ring = [(rng.randrange(0, 100), rng.randrange(0, 10**6)) for _ in range(rng.randrange(0, 6))]
+            phone = ring + [(rng.randrange(0, 100), rng.randrange(0, 10**6)) for _ in range(3)]
+            boots = [rng.randrange(0, 100) for _ in range(rng.randrange(0, 4))]
+            e = [0, 100, 0, 0, 0, phone, boots, ring]
+            ds = rng.randrange(-5, 105)
+            before = [b for b in boots if b <= ds]
+            after = [b for b in boots if b > ds]
+            bb, ba = (max(before) if before else None), (min(after) if after else None)
+            want = ring if ring and any((bb is None or a[0] >= bb) and (ba is None or a[0] < ba)
+                                        for a in ring) else phone
+            self.assertIs(epoch_time._active_anchors(e, ds), want)
+            s = sorted(phone)
+            idx = next((i for i, (a, _) in enumerate(s) if a >= ds), len(s))
+            got = epoch_time.bracket(phone, ds)
+            if 0 < idx < len(s) and s[idx][0] != ds and got[0] == "stalled":
+                self.assertEqual(got[1], (s[idx - 1], s[idx]))
+
+    def test_index_follows_a_list_that_grows(self):
+        anchors = [(100, 1)]
+        self.assertEqual(epoch_time._nearest(anchors, 0), (100, 1))
+        anchors.append((10, 2))
+        self.assertEqual(epoch_time._nearest(anchors, 0), (10, 2))
 
 
 if __name__ == '__main__':

@@ -59,7 +59,13 @@ def read_profile(db):
 
 con = sqlite3.connect(str(DB))
 _rel = clock_events_relation(con)
-rows = con.execute(f"SELECT ring_timestamp, tag, COALESCE(decoded_json, '{{}}'), captured_unix, body FROM {_rel} "
+# Every event feeds the clock (build_epochs), but only the anchors, bedtimes and NSSA
+# inputs (IBI, ACM periods, sleep temperature) are read beyond their ds and capture
+# time: their JSON and bodies alone are fetched, the rest read as '{}' and no body.
+_NSSA_TAGS = "96,114,117"  # 0x60, 0x72, 0x75
+rows = con.execute(f"SELECT ring_timestamp, tag, "
+                   f"CASE WHEN tag IN (66,133,118,{_NSSA_TAGS}) THEN COALESCE(decoded_json, '{{}}') ELSE '{{}}' END, "
+                   f"captured_unix, CASE WHEN tag IN ({_NSSA_TAGS}) THEN body END FROM {_rel} "
                    "WHERE decoded_json IS NOT NULL OR (tag = 65 AND LENGTH(body) >= 14) "
                    "ORDER BY captured_unix, id").fetchall()
 _epochs = build_epochs([r[:4] for r in rows])
@@ -136,12 +142,37 @@ def save_cache():
         pass
 
 
+_correction_key = None
+
+
+def correction_key():
+    """Identity of the IBI correction code: a raw-input cache hit stands in for
+    running it, so editing it must miss."""
+    global _correction_key
+    if _correction_key is None:
+        _correction_key = hashlib.sha256(
+            Path(__file__).with_name("ibi_correction.py").read_bytes()).hexdigest()
+    return _correction_key
+
+
 def stage_bedtime(b_start, b_end, cu, demo):
     """NSSA epochs for one ring bedtime: (epoch start ms list, codes) or None."""
-    inputs = collect_nssa_inputs(decoded_rows(), b_start, b_end, cu, ms, correct_ibis)
-    key = hashlib.sha256(json.dumps([CACHE_VERSION, demo, inputs], sort_keys=True).encode()).hexdigest()
-    hit = cache()["nights"].get(key)
+    # The cache is keyed by the model's exact inputs, which include the corrected
+    # beats — but correcting a night's beats costs ~0.5 s of pure Python, paid for
+    # every night of the history on every rebuild just to look its key up. `raw`
+    # (the uncorrected beats) maps to that key once known, so a hit skips it.
+    raw = collect_nssa_inputs(decoded_rows(), b_start, b_end, cu, ms, lambda beats: beats)
+    raw_key = hashlib.sha256(json.dumps([CACHE_VERSION, correction_key(), demo, raw], sort_keys=True).encode()).hexdigest()
+    keys = cache().setdefault("raw_keys", {})
+    hit = cache()["nights"].get(keys.get(raw_key))
     if hit:  # truthy check: failures are cached as {}, which must not short-circuit
+        return (hit["t"], hit["s"])
+    inputs = dict(raw, ibi=correct_ibis(raw["ibi"]) if raw["ibi"] else [])
+    key = hashlib.sha256(json.dumps([CACHE_VERSION, demo, inputs], sort_keys=True).encode()).hexdigest()
+    keys[raw_key] = key
+    hit = cache()["nights"].get(key)
+    if hit:
+        save_cache()
         return (hit["t"], hit["s"])
     try:
         ts, codes = stager().stage(inputs, demo)

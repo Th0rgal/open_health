@@ -1,6 +1,13 @@
-"""Epoch-aware ring deciseconds -> wall clock, anchored by time-sync and RTC events."""
+"""Epoch-aware ring deciseconds -> wall clock, anchored by time-sync and RTC events.
 
-from bisect import bisect_left
+Every runner maps each of its ~1M events through `make_unix_s` / `undated_reason`, so
+the per-event lookups below go through a sorted index of each anchor list (built once,
+see `_index`) and bisect, instead of re-sorting and scanning every anchor per event —
+that scan made a dashboard rebuild quadratic in the length of the history. The answers
+are identical to the plain definitions, ties included (pinned by test_epoch_time).
+"""
+
+from bisect import bisect_left, bisect_right
 import json
 
 EPOCH_RESET_SLACK_DS = 6 * 3600 * 10
@@ -13,14 +20,65 @@ ANCHOR_AGREEMENT_S = 30 * 60
 ANCHOR_AGREEMENT_FRACTION = 0.02
 
 
+class _Index:
+    """One anchor (or ring-start) list, sorted once for bisecting."""
+
+    __slots__ = ("items", "size", "sorted", "keys", "ukeys", "first")
+
+    def __init__(self, items):
+        self.items, self.size = items, len(items)
+        self.sorted = sorted(items)
+        self.keys = [_key(a) for a in self.sorted]
+        # distinct ds values, and for each the first anchor at it in *list* order —
+        # what `min(items, key=distance)` returns on a tie
+        self.ukeys = sorted(set(self.keys))
+        self.first = {}
+        for pos, a in enumerate(items):
+            self.first.setdefault(_key(a), (pos, a))
+
+
+def _key(item):
+    """An anchor's ds (anchors are `(ds, unix)`; ring starts are bare ds)."""
+    return item if isinstance(item, (int, float)) else item[0]
+
+
+_INDEXES = {}
+
+
+def _index(items):
+    """The sorted index of `items`, built on first use. Keyed by identity and holding a
+    reference, so a freed list's id can't be reused for another; rebuilt if the list
+    has grown since (build_epochs appends while it scans)."""
+    hit = _INDEXES.get(id(items))
+    if hit is None or hit.items is not items or hit.size != len(items):
+        hit = _INDEXES[id(items)] = _Index(items)
+    return hit
+
+
+def _nearest(anchors, ds):
+    """`min(anchors, key=lambda a: abs(a[0] - ds))`, by bisection."""
+    ix = _index(anchors)
+    i = bisect_left(ix.ukeys, ds)
+    best = None
+    for k in ix.ukeys[max(i - 1, 0):i + 1]:
+        if best is None or abs(k - ds) < abs(best - ds):
+            best = k
+        elif abs(k - ds) == abs(best - ds):
+            # equidistant on both sides: min() keeps whichever comes first in the list
+            if ix.first[k][0] < ix.first[best][0]:
+                best = k
+    return ix.first[best][1]
+
+
 def bracket(anchors, ds):
     """How the anchors on either side of `ds` relate: `("consistent", None)`, `("stalled",
     (before, after))` when the counter lost time between them (ring off; the later
     anchor's offset applies from the stall on), or `("erratic", None)` when the counter
     ran faster than wall time (nothing between them is datable). Outside the anchored
     range the nearest anchor extrapolates as usual."""
-    anchors = sorted(anchors)
-    idx = next((i for i, (a, _) in enumerate(anchors) if a >= ds), len(anchors))
+    ix = _index(anchors)
+    anchors = ix.sorted
+    idx = bisect_left(ix.keys, ds)
     if idx == 0 or idx >= len(anchors):
         return "consistent", None
     prev, nxt = anchors[idx - 1], anchors[idx]
@@ -44,27 +102,48 @@ def clock_events_relation(con):
     return "events_with_anchors" if row else "events"
 
 
+ANCHOR_TAGS = (0x42, 0x85)
+
+
+def clock_rows(con, json_tags=(), json_when=None, relation=None):
+    """Every decoded event as `(ds, tag, decoded_json, captured_unix)` in the order
+    `build_epochs` needs, with the JSON fetched only for the clock anchors and
+    `json_tags` (plus rows matching the SQL condition `json_when`), else None.
+
+    `build_epochs` needs every row's ds and capture time but only the anchors' JSON;
+    a runner needs JSON just for the events it reads. Fetching all of it was most of
+    a runner's I/O, for rows it then ignored. `relation` overrides the table read
+    (default: the phone-anchor view when it exists)."""
+    tags = ",".join(str(int(t)) for t in (*ANCHOR_TAGS, *json_tags))
+    cond = f"tag IN ({tags})" + (f" OR ({json_when})" if json_when else "")
+    rel = relation or clock_events_relation(con)
+    return con.execute(
+        f"SELECT ring_timestamp, tag, CASE WHEN {cond} THEN decoded_json END, captured_unix "
+        f"FROM {rel} WHERE decoded_json IS NOT NULL ORDER BY captured_unix, id"
+    ).fetchall()
+
+
 def _active_anchors(e, ds):
     ring_anchors = e[7] if len(e) > 7 else []
     if not ring_anchors:
         return e[5]
-    boots = e[6]
-    before = [b for b in boots if b <= ds]
-    after = [b for b in boots if b > ds]
-    boot_before = max(before) if before else None
-    boot_after = min(after) if after else None
-    if any(
-        (boot_before is None or a[0] >= boot_before)
-        and (boot_after is None or a[0] < boot_after)
-        for a in ring_anchors
-    ):
+    # the ring's own anchors apply when one sits in the same boot as `ds`: between the
+    # last ring_start at or before it and the first one after it
+    boots = _index(e[6]).keys
+    i = bisect_right(boots, ds)
+    boot_before = boots[i - 1] if i > 0 else None
+    boot_after = boots[i] if i < len(boots) else None
+    keys = _index(ring_anchors).keys
+    j = 0 if boot_before is None else bisect_left(keys, boot_before)
+    if j < len(keys) and (boot_after is None or keys[j] < boot_after):
         return ring_anchors
     return e[5]
 
 
 def _interpolate_consistent(anchors, ds, fallback):
-    s = sorted(anchors)
-    idx = bisect_left(s, (ds, -10**18))
+    ix = _index(anchors)
+    s = ix.sorted
+    idx = bisect_left(ix.keys, ds)
     if idx == 0 or idx >= len(s):
         return fallback
     nxt, prev = s[idx], s[idx - 1]
@@ -136,7 +215,7 @@ def make_unix_s(epochs):
             e = epochs[-1]
         active = _active_anchors(e, ds)
         if active:
-            anchor_ds, anchor_unix = min(active, key=lambda a: abs(a[0] - ds))
+            anchor_ds, anchor_unix = _nearest(active, ds)
             nearest_predicted = anchor_unix + (ds - anchor_ds) / 10.0
             kind, pair = bracket(active, ds)
             if kind == "stalled":
@@ -198,7 +277,7 @@ def undated_reason(epochs, ds, captured_unix):
             if boots and min(boots) <= ds < max(boots):
                 return "ambiguous_reboot_stall"
             return None
-        anchor_ds, anchor_unix = min(active, key=lambda a: abs(a[0] - ds))
+        anchor_ds, anchor_unix = _nearest(active, ds)
         nearest_predicted = anchor_unix + (ds - anchor_ds) / 10.0
         predicted = _interpolate_consistent(active, ds, nearest_predicted)
         if predicted <= captured_unix + FUTURE_SLACK_S:
