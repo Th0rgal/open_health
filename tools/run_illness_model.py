@@ -19,7 +19,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from epoch_time import build_epochs, clock_events_relation, is_dated, make_unix_s
+from epoch_time import build_epochs, clock_rows, is_dated, make_unix_s
 from respiratory_rate import respiratory_rate
 
 REPO = Path(__file__).resolve().parent.parent
@@ -31,6 +31,10 @@ N_DAYS = 30
 IBI_TAGS = {0x44, 0x60, 0x71}
 TEMP_TAGS = {0x46, 0x69, 0x75}
 DAY = 86400.0
+# A ring packet's samples sit within minutes of its timestamp (an IBI or HRV packet
+# spans well under an hour, a MET packet a few hours), so a packet stamped further
+# than this outside a window cannot reach into it. Only bounds which rows are parsed.
+PACKET_REACH_S = 2 * DAY
 
 # decision -> (risk level, traffic light) — see illness-detection.md §4
 DECISION = {0: ("BelowThreshold", "NO_SIGNS"), 1: ("Low", "MINOR_SIGNS"),
@@ -56,20 +60,19 @@ def civil(days):
 
 
 def load(db):
+    """Every decoded event, in clock order; JSON only for what the model reads (beats,
+    HRV, temperature, bedtimes, and any event carrying MET minutes), else None."""
     con = sqlite3.connect(str(db))
-    rel = clock_events_relation(con)
-    rows = con.execute(
-        f"SELECT ring_timestamp, tag, decoded_json, captured_unix FROM {rel} "
-        "WHERE decoded_json IS NOT NULL ORDER BY captured_unix, id"
-    ).fetchall()
+    rows = clock_rows(con, (*IBI_TAGS, 0x5D, *TEMP_TAGS, 0x76),
+                      json_when="instr(decoded_json, '\"met\"') > 0")
     con.close()
     return rows
 
 
 def bed_windows(rows, unix_s):
-    """(wake_day_index, start_unix, end_unix) per sleep period from bedtime events."""
+    """(start_unix, end_unix) per sleep period from bedtime events."""
     out = []
-    for ds, tag, dj, cu in rows:
+    for ds, tag, dj, cu, _base in rows:
         if tag != 0x76:
             continue
         d = json.loads(dj)
@@ -81,7 +84,31 @@ def bed_windows(rows, unix_s):
     return out
 
 
-def nightly_biometrics(rows, unix_s, tz, windows):
+def wake_day(end, tz):
+    return int((end + tz * 3600) // DAY)
+
+
+def recent_nightly_biometrics(rows, tz, windows):
+    """`nightly_biometrics` for the nights the model can see: the N_DAYS wake days up
+    to the latest one with biometrics. The same per-day values as computing every
+    night of the history, without parsing and filtering years of beats for nights the
+    30-day series never reaches."""
+    windows = [(s, e) for s, e in windows if e - s >= 3600]
+    if not windows:
+        return {}
+    oldest = min(wake_day(e, tz) for _, e in windows)
+    lo = max(wake_day(e, tz) for _, e in windows) - (N_DAYS - 1)
+    while True:
+        part = [(s, e) for s, e in windows if wake_day(e, tz) >= lo]
+        per_day = nightly_biometrics(rows, tz, part)
+        # Done once the 30 days back from the newest night with data are all in (that
+        # night may be older than the newest window, if recent nights lack HRV).
+        if (per_day and max(per_day) - (N_DAYS - 1) >= lo) or lo <= oldest:
+            return per_day
+        lo = (max(per_day) if per_day else lo) - (N_DAYS - 1)
+
+
+def nightly_biometrics(rows, tz, windows):
     """Per wake-day: avg_breath, avg_hr, lowest_hr, avg_hrv (RMSSD), skin_temp,
     keyed by local calendar day index. Longest sleep per day wins.
 
@@ -91,10 +118,17 @@ def nightly_biometrics(rows, unix_s, tz, windows):
     ibi_t, ibi_v = [], []
     hrv_t, hrv_rmssd, hrv_hr = [], [], []
     temp_t, temp_v = [], []
-    for ds, tag, dj, cu in rows:
+    if not windows:
+        return {}
+    # Samples outside every window are masked out below anyway; skip parsing the
+    # packets that can't reach one.
+    first = min(s for s, _ in windows) - PACKET_REACH_S
+    last = max(e for _, e in windows) + PACKET_REACH_S
+    for ds, tag, dj, cu, base in rows:
+        if not first <= base <= last:
+            continue
         if tag in IBI_TAGS:
             d = json.loads(dj)
-            base = unix_s(ds, cu)
             acc = 0.0
             for v in (d.get("ibi_ms") or []):
                 if v:
@@ -103,7 +137,6 @@ def nightly_biometrics(rows, unix_s, tz, windows):
                     ibi_v.append(v)
         elif tag == 0x5D:  # hrv_event: 5-min avg RMSSD + HR
             d = json.loads(dj)
-            base = unix_s(ds, cu)
             step = float(d.get("interval_min", 5)) * 60.0
             rm = d.get("rmssd_ms") or []
             hb = d.get("hr_bpm") or []
@@ -118,7 +151,6 @@ def nightly_biometrics(rows, unix_s, tz, windows):
                     hrv_hr.append(float(hb[i]) if i < len(hb) else float("nan"))
         elif tag in TEMP_TAGS:
             d = json.loads(dj)
-            base = unix_s(ds, cu)
             for tv in (d.get("temps_c") or []):
                 if tv and tv > 20:  # skin temp; drop obvious off-finger lows
                     temp_t.append(base)
@@ -132,7 +164,7 @@ def nightly_biometrics(rows, unix_s, tz, windows):
         dur = end - start
         if dur < 3600:  # ignore naps <1h for the nightly biometrics
             continue
-        wake_day = int((end + tz * 3600) // DAY)
+        day = wake_day(end, tz)
         hm = (hrv_t >= start) & (hrv_t <= end)
         if hm.sum() < 3:
             continue
@@ -150,20 +182,23 @@ def nightly_biometrics(rows, unix_s, tz, windows):
         skin = float(np.median(temp_v[tm])) if tm.any() else float("nan")
         row = dict(avg_breath=breath, avg_hr=avg_hr, lowest_hr=lowest,
                    avg_hrv=rmssd, skin_temp=skin, dur=dur)
-        if wake_day not in per_day or dur > per_day[wake_day]["dur"]:
-            per_day[wake_day] = row
+        if day not in per_day or dur > per_day[day]["dur"]:
+            per_day[day] = row
     return per_day
 
 
-def activity_by_day(rows, unix_s, tz):
+def activity_by_day(rows, tz, since_day=None):
     """Per local calendar day: (sedentary_seconds, resting_seconds) from MET minutes.
-    resting: MET < 1.05 (lying); sedentary: 1.05 <= MET < 2.0 (sitting/inactive)."""
+    resting: MET < 1.05 (lying); sedentary: 1.05 <= MET < 2.0 (sitting/inactive).
+    Days before `since_day` (a day index) may be incomplete: only later ones are used."""
     sed, rest = {}, {}
-    for ds, tag, dj, cu in rows:
+    since = None if since_day is None else since_day * DAY - tz * 3600 - PACKET_REACH_S
+    for ds, tag, dj, cu, base in rows:
+        if since is not None and base < since:
+            continue
         d = json.loads(dj) if '"met"' in dj else None
         if not d or "met" not in d:
             continue
-        base = unix_s(ds, cu)
         for i, mv in enumerate(d["met"] or []):
             mv = float(mv)
             day = int((base + i * 60.0 + tz * 3600) // DAY)
@@ -208,15 +243,19 @@ def run(db, tz, profile):
     epochs = build_epochs(rows)
     unix_s = make_unix_s(epochs)
     # Undated data (an untrustworthy boot clock) belongs to no night or day; mirrors
-    # the shared summary and the iOS IllnessModel.
-    rows = [row for row in rows if is_dated(epochs, row[0], row[3])]
+    # the shared summary and the iOS IllnessModel. Rows without JSON feed nothing
+    # below (load() fetched it for every event that does), so they aren't dated; each
+    # kept row carries its wall-clock time, computed once.
+    rows = [(ds, tag, dj, cu, unix_s(ds, cu)) for ds, tag, dj, cu in rows
+            if dj is not None and is_dated(epochs, ds, cu)]
 
     windows = bed_windows(rows, unix_s)
-    per_day = nightly_biometrics(rows, unix_s, tz, windows)
+    per_day = recent_nightly_biometrics(rows, tz, windows)
     if not per_day:
         return {"available": False, "status": "MISSING_SLEEP_DATA"}
-    sed, rest = activity_by_day(rows, unix_s, tz)
     anchor = max(per_day)  # latest wake day = "today" (index 0)
+    # the series pairs each night with the day before it: anchor-N_DAYS .. anchor-1
+    sed, rest = activity_by_day(rows, tz, since_day=anchor - N_DAYS)
 
     (breath, avg_hr, low_hr, hrv, temp_dev, sed_c, rest_c,
      skin, base_temp) = series(per_day, sed, rest, anchor)
