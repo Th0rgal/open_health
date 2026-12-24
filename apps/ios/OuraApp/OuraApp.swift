@@ -178,6 +178,7 @@ struct SyncView: View {
     @State private var clockReport: String?
     @State private var confirmReset = false
     @State private var confirmWipeRing = false
+    @State private var confirmSwitchRing = false
     @State private var showRestorePicker = false
     @State private var restoreNote: String?
     @FocusState private var keyFocused: Bool
@@ -351,8 +352,32 @@ struct SyncView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             pairReset
+            if ring.previousRing != nil { switchRing }
         }
     }
+
+    /// Pairing or pasting another key archives the old one; this brings it back.
+    private var switchRing: some View {
+        Button {
+            keyFocused = false
+            confirmSwitchRing = true
+        } label: {
+            Text("Switch back to \(previousRingName)").underline()
+                .font(.footnote).foregroundStyle(Obs.ink)
+        }
+        .buttonStyle(.plain)
+        .disabled(ring.busy)
+        .alert("Switch back to \(previousRingName)?", isPresented: $confirmSwitchRing) {
+            Button("Cancel", role: .cancel) {}
+            Button("Switch") {
+                if let restored = ring.switchToPreviousRing() { key = restored; showKey = false }
+            }
+        } message: {
+            Text("This iPhone will use that ring's saved key again. The current key is kept, so you can switch back. Synced data is not affected.")
+        }
+    }
+
+    private var previousRingName: String { ring.previousRing?.serial ?? "your previous ring" }
 
     /// Adopt a factory-reset ring without a computer: mint the key on this iPhone.
     private var pairReset: some View {
