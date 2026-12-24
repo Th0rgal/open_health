@@ -199,6 +199,9 @@ upstream clang lacks, while a distro clang ships no compiler-rt or libunwind for
 - **Crash forensics**: iOS infers a low-memory kill from a leftover session log and subscribes
   to MetricKit. Android reads `ActivityManager.getHistoricalProcessExitReasons`, which reports
   the reason (LOW_MEMORY / ANR / native crash) directly.
+- **Previous ring key**: iOS archives the saved auth key before replacing it (pairing another
+  ring, or pasting another key) and offers "Switch back to …" under the pairing key. Android
+  still overwrites its single stored key.
 - **Polysomnograph crosshair**: web has a hover crosshair; iOS uses a touch scrubber
   (drag across the lanes) — same idea, adapted to the input.
 - **DNA explorer** (`/dna`): reads genome `*.vcf.gz` files and scores single-SNP **traits**

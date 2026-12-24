@@ -237,30 +237,129 @@ enum DB {
 }
 
 /// The ring auth key (exported from the desktop client) kept in the Keychain.
+///
+/// A key cannot be read back off a ring, so replacing it here must not destroy the last
+/// copy: a *different* saved key is first copied into its own archive slot.
 enum Keychain {
-    private static let account = "ring-auth-key"
-    static func saveKey(_ hex: String) {
-        let data = Data(hex.utf8)
-        let base: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
-                                    kSecAttrAccount as String: account]
-        SecItemDelete(base as CFDictionary)
-        var add = base
-        add[kSecValueData as String] = data
-        SecItemAdd(add as CFDictionary, nil)
+    struct ArchivedKey: Equatable {
+        let account: String
+        let hex: String
+        /// Serial of the ring the key was used with, when it was known.
+        let serial: String?
     }
+
+    /// Tests point this at a throwaway account so they never touch a real key.
+    static var account = "ring-auth-key"
+    private static var archivePrefix: String { account + "-previous-" }
+
+    /// Save `hex` as the key in use. `currentSerial` labels the key it replaces.
+    /// Archiving never blocks the save, because the ring may already hold only the new
+    /// key. Returns whether the key is stored.
+    @discardableResult
+    static func saveKey(_ hex: String, currentSerial: String? = nil) -> Bool {
+        if let current = loadKey() {
+            if same(current, hex) { return true }
+            if !archive(current, serial: currentSerial) { dlog("key", "archiving the replaced key FAILED") }
+        }
+        return replaceKey(with: hex)
+    }
+
+    /// For a key that no longer opens anything, so any archived copy goes too.
     static func clearKey() {
-        SecItemDelete([kSecClass as String: kSecClassGenericPassword,
-                       kSecAttrAccount as String: account] as CFDictionary)
+        if let current = loadKey() {
+            for copy in allArchived() where same(copy.hex, current) { delete(copy.account) }
+        }
+        delete(account)
     }
-    static func loadKey() -> String? {
+
+    static func loadKey() -> String? { try? readKey(account) }
+
+    /// Replaced keys, most recently replaced first. Excludes the key in use.
+    static func archivedKeys() -> [ArchivedKey] {
+        let current = loadKey()
+        return allArchived().filter { a in current.map { !same($0, a.hex) } ?? true }
+    }
+
+    /// Put `archived` back in use. Unlike `saveKey` nothing forces this change, so it stops
+    /// unless the key in use is safely archived first.
+    static func restore(_ archived: ArchivedKey, currentSerial: String?) -> Bool {
+        do {
+            if let current = try readKey(account), !same(current, archived.hex),
+               !archive(current, serial: currentSerial) { return false }
+        } catch { return false }
+        return replaceKey(with: archived.hex)
+    }
+
+    private struct ReadError: Error { let status: OSStatus }
+
+    /// nil when no key is saved; throws when there may be one that can't be read now.
+    private static func readKey(_ account: String) throws -> String? {
+        var q = query(account)
+        q[kSecReturnData as String] = true
+        q[kSecMatchLimit as String] = kSecMatchLimitOne
+        var out: AnyObject?
+        let status = SecItemCopyMatching(q as CFDictionary, &out)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess, let data = out as? Data,
+              let s = String(data: data, encoding: .utf8) else { throw ReadError(status: status) }
+        return s
+    }
+
+    /// Once stored, the key in use must not also sit in the archive: a factory reset
+    /// clears only the main slot and would leave a dead key to switch back to.
+    private static func replaceKey(with hex: String) -> Bool {
+        guard write(hex, account: account) else { return false }
+        for copy in allArchived() where same(copy.hex, hex) { delete(copy.account) }
+        return true
+    }
+
+    private static func archive(_ hex: String, serial: String?) -> Bool {
+        let older = allArchived()
+        // Zero-padded milliseconds sort by age; stay after the newest even if the clock moved back.
+        let newest = older.first.flatMap { Int64($0.account.dropFirst(archivePrefix.count)) } ?? 0
+        let stamp = max(Int64(Date().timeIntervalSince1970 * 1000), newest + 1)
+        let slot = archivePrefix + String(format: "%015lld", stamp)
+        guard write(hex, account: slot, label: serial),
+              allArchived().contains(where: { $0.account == slot && $0.hex == hex }) else { return false }
+        for duplicate in older where same(duplicate.hex, hex) { delete(duplicate.account) }
+        return true
+    }
+
+    private static func allArchived() -> [ArchivedKey] {
+        // List names first, then read only our own slots.
         let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
-                                kSecAttrAccount as String: account,
-                                kSecReturnData as String: true,
-                                kSecMatchLimit as String: kSecMatchLimitOne]
+                                kSecReturnAttributes as String: true,
+                                kSecMatchLimit as String: kSecMatchLimitAll]
         var out: AnyObject?
         guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess,
-              let data = out as? Data, let s = String(data: data, encoding: .utf8) else { return nil }
-        return s
+              let items = out as? [[String: Any]] else { return [] }
+        return items.compactMap { item -> ArchivedKey? in
+            guard let account = item[kSecAttrAccount as String] as? String, account.hasPrefix(archivePrefix),
+                  let hex = try? readKey(account) else { return nil }
+            let serial = item[kSecAttrLabel as String] as? String
+            return ArchivedKey(account: account, hex: hex, serial: serial?.isEmpty == false ? serial : nil)
+        }
+        .sorted { $0.account > $1.account }
+    }
+
+    private static func same(_ a: String, _ b: String) -> Bool { a.lowercased() == b.lowercased() }
+
+    private static func query(_ account: String) -> [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword, kSecAttrAccount as String: account]
+    }
+
+    private static func delete(_ account: String) { SecItemDelete(query(account) as CFDictionary) }
+
+    /// Updates in place: deleting first would lose the old value if the add then failed.
+    private static func write(_ hex: String, account: String, label: String? = nil) -> Bool {
+        var values: [String: Any] = [kSecValueData as String: Data(hex.utf8)]
+        if let label { values[kSecAttrLabel as String] = label }
+        var status = SecItemUpdate(query(account) as CFDictionary, values as CFDictionary)
+        if status == errSecItemNotFound {
+            status = SecItemAdd(query(account).merging(values) { $1 } as CFDictionary, nil)
+        }
+        if status != errSecSuccess { dlog("key", "Keychain write failed: \(status)") }
+        return status == errSecSuccess
     }
 }
 
@@ -319,6 +418,9 @@ final class RingSync: ObservableObject {
     /// targets THIS ring and not one that merely won the scan.
     @Published private(set) var knownSerial: String? = UserDefaults.standard.string(forKey: "ring.serial")
 
+    /// The ring this iPhone used before the current one, when its key is still archived.
+    @Published private(set) var previousRing: Keychain.ArchivedKey?
+
     /// A launch/foreground refresh is useful, but reconnecting twice while someone
     /// briefly switches apps is not. Manual sync remains available at any time.
     static let automaticSyncCooldown: TimeInterval = 3 * 60
@@ -371,7 +473,10 @@ final class RingSync: ObservableObject {
         }
         let timestamp = UserDefaults.standard.double(forKey: Self.lastSuccessfulSyncKey)
         lastSuccessfulSyncAt = timestamp > 0 ? Date(timeIntervalSince1970: timestamp) : nil
+        refreshPreviousRing()
     }
+
+    private func refreshPreviousRing() { previousRing = Keychain.archivedKeys().first }
 
     var wasRecentlySynced: Bool {
         lastSuccessfulSyncAt.map { Date().timeIntervalSince($0) < Self.automaticSyncCooldown } ?? false
@@ -484,6 +589,58 @@ final class RingSync: ObservableObject {
         guard !serial.isEmpty, serial != "unknown" else { return }
         knownSerial = serial
         UserDefaults.standard.set(serial, forKey: "ring.serial")
+    }
+
+    /// Save the key a ring just accepted. A different key means a different ring (or a
+    /// re-paired one), so what we remember about the old one no longer applies. The serial
+    /// matters most: a factory reset uses it to confirm which ring it is about to wipe.
+    @discardableResult
+    func adoptKey(_ hex: String) -> Bool {
+        defer { refreshPreviousRing() }
+        guard Keychain.loadKey()?.lowercased() != hex.lowercased() else { return true }
+        let old = (serial: knownSerial, peripheral: preferredPeripheralID)
+        forgetRingIdentity()
+        guard Keychain.saveKey(hex, currentSerial: old.serial) else {
+            if let serial = old.serial { rememberSerial(serial) }
+            rememberPeripheral(old.peripheral)
+            return false
+        }
+        return true
+    }
+
+    /// Always before the key changes: if the app dies midway, no key may be left next to
+    /// another ring's serial.
+    private func forgetRingIdentity() {
+        knownSerial = nil
+        UserDefaults.standard.removeObject(forKey: "ring.serial")
+        UserDefaults.standard.removeObject(forKey: Self.preferredPeripheralKey)
+    }
+
+    /// Go back to the ring used before this one (a replacement paired by mistake, or two
+    /// rings in turn). Only swaps what this iPhone remembers: no ring is contacted, synced
+    /// data stays, and the current key is archived so the switch can be undone the same way.
+    /// Returns the key now in use, or nil when nothing changed.
+    func switchToPreviousRing() -> String? {
+        guard !busy, let previous = Keychain.archivedKeys().first else { return nil }
+        let leaving = (serial: knownSerial, peripheral: preferredPeripheralID)
+        forgetRingIdentity()
+        guard Keychain.restore(previous, currentSerial: leaving.serial) else {
+            if let serial = leaving.serial { rememberSerial(serial) }
+            rememberPeripheral(leaving.peripheral)
+            refreshPreviousRing()
+            status = "Couldn’t switch rings: the current key could not be saved first. Nothing changed."
+            return nil
+        }
+        if let serial = previous.serial { rememberSerial(serial) }
+        UserDefaults.standard.removeObject(forKey: Self.lastSuccessfulSyncKey)
+        clearIncompleteSync()
+        lastSuccessfulSyncAt = nil
+        lastReport = nil
+        connectionIssue = nil
+        refreshPreviousRing()
+        dlog("pair", "switched back to the previous ring's key")
+        status = "Switched to \(previous.serial ?? "your previous ring"). Connect & sync to use it."
+        return previous.hex
     }
 
     /// **DESTRUCTIVE.** Wipe the ring back to factory state. Erases its auth key, every
@@ -605,10 +762,16 @@ final class RingSync: ObservableObject {
             let report = try await s.pair(existingKeyHex: existingKeyHex)
             // Persist BEFORE anything else can fail: the ring now holds this key and
             // will not hand it back.
-            Keychain.saveKey(report.keyHex)
-            rememberSerial(report.serial)
-            rememberPeripheral(t.connectedPeripheralID)
+            let saved = adoptKey(report.keyHex)
+            if saved {
+                rememberSerial(report.serial)
+                rememberPeripheral(t.connectedPeripheralID)
+            }
             dlog("pair", "paired \(report.serial) minted=\(report.minted)")
+            guard saved else {
+                status = "paired with \(report.serial), but this iPhone couldn't save the key. Copy it now: it can't be read off the ring."
+                return report.keyHex
+            }
             status = "paired with \(report.serial) — key saved to this iPhone. Back it up: it can't be read off the ring."
             return report.keyHex
         } catch {
@@ -701,7 +864,7 @@ final class RingSync: ObservableObject {
                 t.disconnect()
                 if case BLEError.ringNotAdvertising = error, !excludedPeripherals.isEmpty {
                     connectionIssue = "Your ring wasn’t found"
-                    status = "Couldn’t find your paired ring. Another Oura ring nearby rejected this key — move the other ring away or place yours on its charger."
+                    status = "Couldn’t find your paired ring. Another Oura ring nearby rejected this key — move the other ring away or place yours on its charger. \(Self.replacementHint)"
                     clearIncompleteSync()
                     return nil
                 }
@@ -739,7 +902,7 @@ final class RingSync: ObservableObject {
                 let progress = SyncProgressBridge { [weak self] stage, bytesLeft, events in
                     guard self?.attemptID == expectedAttempt, self?.busy == true, self?.paused == false else { return }
                     if stage == "setup" {
-                        Keychain.saveKey(key)
+                        self?.adoptKey(key)
                     }
                     if events > 0 {
                         self?.rememberPeripheral(t.connectedPeripheralID)
@@ -747,9 +910,10 @@ final class RingSync: ObservableObject {
                     self?.showProgress(stage: stage, bytesLeft: bytesLeft, events: events)
                 }
                 let report = try await s.sync(dbPath: DB.url.path, keyHex: key, progress: progress)
-                Keychain.saveKey(key)
-                rememberSerial(report.serial)
-                rememberPeripheral(t.connectedPeripheralID)
+                if adoptKey(key) {
+                    rememberSerial(report.serial)
+                    rememberPeripheral(t.connectedPeripheralID)
+                }
 
                 lastReport = report
                 let completedAt = Date()
@@ -786,7 +950,7 @@ final class RingSync: ObservableObject {
                         attempt += 1
                         continue
                     }
-                    status = "Your ring rejected this pairing key. Use the key from the phone that originally set up this ring."
+                    status = "Your ring rejected this pairing key. Use the key from the phone that originally set up this ring. \(Self.replacementHint)"
                     dlog("sync", "not retrying: auth rejection is deterministic")
                     // Deterministic rejection — an eager resume would just re-fail.
                     clearIncompleteSync()
@@ -865,6 +1029,8 @@ final class RingSync: ObservableObject {
         if minutes < 60 { return "\(minutes) min" }
         return String(format: "%.1f h", Double(minutes) / 60)
     }
+
+    private static let replacementHint = "If this is a replacement ring, factory-reset it, then choose “Pair a factory-reset ring”."
 
     private static func isAuthenticationFailure(_ error: Error) -> Bool {
         let s = String(describing: error).lowercased()
