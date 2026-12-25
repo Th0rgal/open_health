@@ -290,14 +290,27 @@ impl RingClock {
         prev.1 as f64 + frac * (next.1 - prev.1) as f64
     }
 
+    /// The anchor closest to `ds`; ties go to the earliest one in the slice. `anchors`
+    /// is sorted, so this is a binary search: `resolve` runs for every stored event, and
+    /// scanning a long epoch's anchors each time makes a summary quadratic in its length.
+    fn nearest_anchor(anchors: &[(i64, i64)], ds: i64) -> Option<&(i64, i64)> {
+        let idx = anchors.partition_point(|(a, _)| *a < ds);
+        let after = anchors.get(idx);
+        let Some(&(before_ds, _)) = idx.checked_sub(1).map(|i| &anchors[i]) else {
+            return after;
+        };
+        let distance = |a: i64| (a as i128 - ds as i128).unsigned_abs();
+        match after {
+            Some((after_ds, _)) if distance(*after_ds) < distance(before_ds) => after,
+            _ => anchors.get(anchors.partition_point(|(a, _)| *a < before_ds)),
+        }
+    }
+
     pub(crate) fn resolve(&self, ds: i64, captured_unix: i64) -> Resolved {
         let epoch = self.epoch_for(ds, captured_unix);
         let active = Self::active_anchors(epoch, ds);
         let mut had_in_epoch_anchor = false;
-        if let Some((anchor_ds, anchor_unix)) = active
-            .iter()
-            .min_by_key(|(a, _)| (*a as i128 - ds as i128).unsigned_abs())
-        {
+        if let Some((anchor_ds, anchor_unix)) = Self::nearest_anchor(active, ds) {
             had_in_epoch_anchor = true;
             let nearest_predicted = *anchor_unix as f64 + (ds - *anchor_ds) as f64 / 10.0;
             let predicted = match Self::bracket(active, ds) {
@@ -569,6 +582,25 @@ mod tests {
 
     fn event(ds: i64, tag: u8, json: &str, captured: i64) -> (i64, u8, String, i64) {
         (ds, tag, json.into(), captured)
+    }
+
+    #[test]
+    fn nearest_anchor_matches_a_full_scan() {
+        // Every subset of these, with two anchors on one ds and ties halfway between.
+        let all = [(0, 0), (4, 1), (4, 2), (6, 3), (7, 4), (13, 5), (21, 6)];
+        for subset in 0..1u32 << all.len() {
+            let anchors: Vec<(i64, i64)> = (0..all.len())
+                .filter(|i| subset & (1 << i) != 0)
+                .map(|i| all[i])
+                .collect();
+            for ds in -2..=24 {
+                let scan = anchors
+                    .iter()
+                    .min_by_key(|(a, _)| (*a as i128 - ds as i128).unsigned_abs());
+                let got = RingClock::nearest_anchor(&anchors, ds);
+                assert_eq!(got, scan, "{anchors:?} at {ds}");
+            }
+        }
     }
 
     #[test]
