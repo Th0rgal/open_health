@@ -105,6 +105,15 @@ struct ProfileSettingsView: View {
         self.onSaved = onSaved
     }
 
+    private func profileField(_ title: LocalizedStringKey, value: Binding<Double>) -> some View {
+        LabeledContent(title) {
+            TextField("", value: value, format: .number.precision(.fractionLength(0...1)))
+                .keyboardType(.decimalPad)
+                .multilineTextAlignment(.trailing)
+                .accessibilityLabel(Text(title))
+        }
+    }
+
     var body: some View {
         NavigationStack {
             Form {
@@ -114,14 +123,10 @@ struct ProfileSettingsView: View {
                         Text("Male").tag("M")
                         Text("Other").tag("O")
                     }
-                    TextField("Age", value: $profile.age, format: .number.precision(.fractionLength(0...1)))
-                        .keyboardType(.decimalPad)
-                    TextField("Height (cm)", value: $profile.heightCm, format: .number.precision(.fractionLength(0...1)))
-                        .keyboardType(.decimalPad)
-                    TextField("Weight (kg)", value: $profile.weightKg, format: .number.precision(.fractionLength(0...1)))
-                        .keyboardType(.decimalPad)
-                    TextField("Ring size", value: $profile.ringSize, format: .number.precision(.fractionLength(0...1)))
-                        .keyboardType(.decimalPad)
+                    profileField("Age", value: $profile.age)
+                    profileField("Height (cm)", value: $profile.heightCm)
+                    profileField("Weight (kg)", value: $profile.weightKg)
+                    profileField("Ring size", value: $profile.ringSize)
                 } header: {
                     Text("Your data")
                 } footer: {
@@ -176,7 +181,7 @@ struct ProfileSettingsView: View {
             }
             .scrollContentBackground(.hidden)
             .background(Obs.canvas.ignoresSafeArea())
-            .navigationTitle("profile")
+            .navigationTitle("Profile")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
