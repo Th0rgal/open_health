@@ -12,7 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 oura-protocol = { git = "https://github.com/Th0rgal/open_oura", rev = "ef5d6c3ac1b22e320a096dcfe4480fc10907ef6f" }
-oura-link = { git = "https://github.com/Th0rgal/open_oura", rev = "ef5d6c3ac1b22e320a096dcfe4480fc10907ef6f" }
+oura-link = { git = "https://github.com/Th0rgal/open_oura", rev = "ef5d6c3ac1b22e320a096dcfe4480fc10907ef6f", default-features = false }
 oura-store = { git = "https://github.com/Th0rgal/open_oura", rev = "ef5d6c3ac1b22e320a096dcfe4480fc10907ef6f" }
 oura-summary = { path = "../oura-summary" }
 oura-dna = { path = "../oura-dna" }
@@ -20,6 +20,7 @@ clap = { version = "4", features = ["derive", "env"] }
 libc = "0.2"
 tokio = { version = "1", features = ["full"] }
 anyhow = "1"
+async-trait = "0.1"
 hex = "0.4"
 serde_json = "1"
 regex = "1"
@@ -37,7 +38,10 @@ wry = { version = "0.57", optional = true }
 tao = { version = "0.37", optional = true }
 
 [features]
-default = []
+# Bluetooth (btleplug). On by default; build with --no-default-features where
+# btleplug has no backend (e.g. FreeBSD) for the offline commands and dashboard.
+default = ["ble"]
+ble = ["oura-link/ble"]
 appimage = ["dep:wry", "dep:tao"]
 # Run the activity model in-process via LibTorch instead of shelling out to
 # tools/run_activity_model.py. On Apple Silicon the only libtorch is the pip

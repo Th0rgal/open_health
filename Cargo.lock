@@ -2231,6 +2231,7 @@ name = "oura-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "clap",
  "getrandom 0.3.4",
  "hex",
