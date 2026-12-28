@@ -7,12 +7,13 @@ use std::time::Duration;
 use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand};
 
-use oura_link::ble::{self, BleTransport};
+use crate::ble::BleTransport;
 use oura_link::OuraClient;
 use oura_store::storage::Store;
 
 #[cfg(feature = "torch")]
 mod activity_model;
+mod ble;
 mod blood;
 mod dashboard;
 mod dna;

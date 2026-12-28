@@ -13,7 +13,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast;
 
-use oura_link::ble::BleTransport;
+use crate::ble::BleTransport;
 use oura_link::client::AcmSample;
 use oura_link::transport::Transport;
 use oura_link::OuraClient;

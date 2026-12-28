@@ -12,7 +12,7 @@
 
 use anyhow::Result;
 
-use oura_link::ble::BleTransport;
+use crate::ble::BleTransport;
 use oura_link::OuraClient;
 
 /// Serve the game at `127.0.0.1:port` (see [`crate::motion_server::run`]).
