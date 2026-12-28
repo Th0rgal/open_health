@@ -96,6 +96,7 @@ class BleTransport(
     private val handler = Handler(thread.looper)
 
     private var gatt: BluetoothGatt? = null
+    private var discoveredGatt: BluetoothGatt? = null
     private var writeChar: BluetoothGattCharacteristic? = null
 
     // Every notify/indicate characteristic merged into one stream of raw frames.
@@ -545,8 +546,17 @@ class BleTransport(
         }
     }
 
+    /**
+     * Once per connection. The ring negotiates the MTU too, so [BluetoothGattCallback.onMtuChanged]
+     * can fire twice; a second discovery would subscribe in parallel with the first and leave
+     * the link busy when the first request goes out.
+     */
     private fun startDiscovery(g: BluetoothGatt) {
-        synchronized(lock) { stage = "discovering services/characteristics" }
+        synchronized(lock) {
+            if (discoveredGatt === g) return
+            discoveredGatt = g
+            stage = "discovering services/characteristics"
+        }
         if (!g.discoverServices()) {
             finishConnect(Result.failure(BleError.Gatt("discoverServices", -1)))
         }

@@ -79,6 +79,8 @@ class SyncEngine(private val context: Context) {
 
         internal fun isAuthenticationFailure(message: String): Boolean {
             val s = message.lowercase()
+            // Silence is a link problem, not a verdict on the key: worth another attempt.
+            if (s.contains("no nonce response") || s.contains("no authenticate response")) return false
             return s.contains("authentication failed") || s.contains("ring rejected auth")
         }
 

@@ -14,6 +14,7 @@ class RingSyncFormatTest {
         assertTrue(SyncEngine.isAuthenticationFailure("protocol error: authentication failed"))
         assertTrue(SyncEngine.isAuthenticationFailure("Ring rejected auth key"))
         assertFalse(SyncEngine.isAuthenticationFailure("BLE link lost mid-batch"))
+        assertFalse(SyncEngine.isAuthenticationFailure("authentication failed: no nonce response (expected ext 0x2c)"))
         assertFalse(SyncEngine.isAuthenticationFailure("extended history request failed with result code 0xff"))
     }
 
