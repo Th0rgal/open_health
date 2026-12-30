@@ -451,6 +451,29 @@ async fn maybe_auth(client: &OuraClient<BleTransport>, key: &Option<[u8; 16]>) -
     }
 }
 
+/// Whether a command opens a session with the ring, and so needs the auth key
+/// discovered and loaded. Every command that is handed `key` must be listed here:
+/// one that is missing always sees `None` and fails as if `--key-file` was not given.
+fn uses_ring(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Pair
+            | Command::Info
+            | Command::Sync { .. }
+            | Command::Latest
+            | Command::LiveHr { .. }
+            | Command::Accel { .. }
+            | Command::SleepAnalyze { .. }
+            | Command::Viz { .. }
+            | Command::Game { .. }
+            | Command::Rdata { .. }
+            | Command::Features { .. }
+            | Command::Subscribe { .. }
+            | Command::FeatureMode { .. }
+            | Command::FeatureStatus
+    )
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -463,20 +486,7 @@ async fn main() -> Result<()> {
         .init();
 
     let mut cli = Cli::parse();
-    let uses_ring = matches!(
-        cli.command,
-        Command::Pair
-            | Command::Info
-            | Command::Sync { .. }
-            | Command::Latest
-            | Command::LiveHr { .. }
-            | Command::Accel { .. }
-            | Command::SleepAnalyze { .. }
-            | Command::Viz { .. }
-            | Command::Game { .. }
-            | Command::Rdata { .. }
-            | Command::FeatureMode { .. }
-    );
+    let uses_ring = uses_ring(&cli.command);
     if cli.key_file.is_none() && (uses_ring || matches!(cli.command, Command::Dashboard { .. })) {
         cli.key_file = discover_key(&cli.db)?;
     }
@@ -1719,6 +1729,23 @@ mod tests {
         std::fs::write(dir.join("oura.key"), "test").unwrap();
         assert_eq!(discover_key(&db).unwrap(), Some(dir.join("oura.key")));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn feature_commands_load_the_auth_key() {
+        for args in [
+            vec!["oura", "features"],
+            vec!["oura", "subscribe", "real_steps"],
+            vec!["oura", "feature-mode", "real_steps"],
+            vec!["oura", "feature-status"],
+        ] {
+            let cli = Cli::try_parse_from(&args).unwrap();
+            assert!(uses_ring(&cli.command), "{args:?} must load the auth key");
+        }
+        for args in [vec!["oura", "scan"], vec!["oura", "events"], vec!["oura", "redecode"]] {
+            let cli = Cli::try_parse_from(&args).unwrap();
+            assert!(!uses_ring(&cli.command), "{args:?} must not load the auth key");
+        }
     }
 
     #[test]
