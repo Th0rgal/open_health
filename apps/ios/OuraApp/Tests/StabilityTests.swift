@@ -12,6 +12,16 @@ final class StabilityTests: XCTestCase {
         XCTAssertEqual(restored.analysis_version, summary.analysis_version)
     }
 
+    func testSilenceDuringAuthIsNotARejectedKey() {
+        func rejected(_ message: String) -> Bool {
+            RingSync.isAuthenticationFailure(SyncError.Failed(message))
+        }
+        XCTAssertTrue(rejected("authentication failed: ring rejected auth: state=0x01 (AuthenticationError)"))
+        XCTAssertFalse(rejected("authentication failed: no nonce response (expected ext 0x2c). ring sent 0 packet(s)"))
+        XCTAssertFalse(rejected("authentication failed: no authenticate response (expected ext 0x2e). ring sent 0 packet(s)"))
+        XCTAssertFalse(rejected("BLE link lost mid-batch"))
+    }
+
     func testRebootedRingDoesNotReuseSleepCacheKey() {
         var first = NightRow(start_ds: 100)
         first.start_unix = 1000

@@ -866,8 +866,11 @@ final class RingSync: ObservableObject {
         return String(format: "%.1f h", Double(minutes) / 60)
     }
 
-    private static func isAuthenticationFailure(_ error: Error) -> Bool {
+    nonisolated static func isAuthenticationFailure(_ error: Error) -> Bool {
         let s = String(describing: error).lowercased()
+        // Silence is a link problem, not a verdict on the key: worth another attempt.
+        // Same rule as SyncEngine.isAuthenticationFailure on Android.
+        if s.contains("no nonce response") || s.contains("no authenticate response") { return false }
         return s.contains("authentication failed") || s.contains("ring rejected auth")
     }
 }
