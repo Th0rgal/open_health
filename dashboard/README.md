@@ -96,6 +96,7 @@ actual state. It's best-effort — a failed read never fails the sync.
   baselines + deltas, per-day movement profile + active calories, the
   device/data-health panel, and the one-line digest. It serves the page plus a small
   JSON API: `GET /api/summary`, `GET/POST /api/profile`, `POST /api/sync`,
+  `POST /api/sync-stream` (the same sync, with progress as newline-delimited JSON),
   `POST /api/feature` (toggle a capability), and `GET/POST /api/ring-key`. Mutating
   endpoints require a same-origin `X-Oura-Dash` header (CSRF guard) and the server is
   loopback-only with a Host-header check.
