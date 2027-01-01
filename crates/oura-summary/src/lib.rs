@@ -1510,11 +1510,74 @@ fn asleep_span(sleep_state: &[(i64, i64)], from_ds: i64, to_ds: i64) -> Option<(
     (last > first).then(|| (window[first].0, window[last].0))
 }
 
+#[cfg(test)]
 fn normalize_bed_periods(
+    periods: Vec<BedPeriod>,
+    sleep_support: &[(i64, i64)],
+    pulse_support: &[(i64, i64, usize)],
+    sleep_state: &[(i64, i64)],
+    unix_s_at: impl Fn(i64, i64) -> f64 + Copy,
+) -> Vec<BedPeriod> {
+    normalize_bed_periods_with_wake(
+        periods,
+        sleep_support,
+        pulse_support,
+        sleep_state,
+        &[],
+        unix_s_at,
+    )
+}
+
+/// Earliest sustained waking-activity cluster (`>= 4` distinct active minutes inside any
+/// 10-minute window) at or after `original_end - 5 min`. Bucketing by minute prevents
+/// overlapping `motion_event` (30 s) and `activity_information` (60 s) timestamps from
+/// double-counting a brief 1–2 min bathroom trip, while stopping `normalize_bed_periods`
+/// from stretching a clean wake-up past getting up and walking around.
+fn wake_movement_wall(
+    original_end: i64,
+    captured_unix: i64,
+    wake_activity: &[(i64, i64)],
+    unix_s_at: impl Fn(i64, i64) -> f64 + Copy,
+) -> Option<i64> {
+    if wake_activity.is_empty() {
+        return None;
+    }
+    let end_unix = unix_s_at(original_end, captured_unix);
+    let mut minute_first_ds: std::collections::BTreeMap<i64, i64> = Default::default();
+    for &(w_ds, w_cu) in wake_activity {
+        let raw_delta = w_ds - original_end;
+        if raw_delta < -3_000 || raw_delta > MAX_SLEEP_SIGNAL_EXTENSION_DS {
+            continue;
+        }
+        let wall_delta = unix_s_at(w_ds, w_cu) - end_unix;
+        if (wall_delta - raw_delta as f64 / 10.0).abs() <= EPOCH_ALIGNMENT_SLACK_S {
+            let minute = w_ds.div_euclid(600);
+            minute_first_ds
+                .entry(minute)
+                .and_modify(|cur| *cur = (*cur).min(w_ds))
+                .or_insert(w_ds);
+        }
+    }
+    const WAKE_WINDOW_MIN: i64 = 10;
+    const WAKE_MIN_MINUTES: usize = 4;
+    let minutes: Vec<(i64, i64)> = minute_first_ds.into_iter().collect();
+    if minutes.len() < WAKE_MIN_MINUTES {
+        return None;
+    }
+    for i in 0..=minutes.len() - WAKE_MIN_MINUTES {
+        if minutes[i + WAKE_MIN_MINUTES - 1].0 - minutes[i].0 <= WAKE_WINDOW_MIN {
+            return Some(minutes[i].1.max(original_end));
+        }
+    }
+    None
+}
+
+fn normalize_bed_periods_with_wake(
     mut periods: Vec<BedPeriod>,
     sleep_support: &[(i64, i64)],
     pulse_support: &[(i64, i64, usize)],
     sleep_state: &[(i64, i64)],
+    wake_activity: &[(i64, i64)],
     unix_s_at: impl Fn(i64, i64) -> f64 + Copy,
 ) -> Vec<BedPeriod> {
     periods.sort_by(|a, b| {
@@ -1579,12 +1642,20 @@ fn normalize_bed_periods(
         }
         let original_end = period.end_ds;
         let end_unix = unix_s_at(original_end, period.captured_unix);
-        let wall = staged_starts
+        let mut wall = staged_starts
             .iter()
             .copied()
             .filter(|start| *start > original_end)
             .min()
             .unwrap_or(i64::MAX);
+        if let Some(wake_wall) = wake_movement_wall(
+            original_end,
+            period.captured_unix,
+            wake_activity,
+            unix_s_at,
+        ) {
+            wall = wall.min(wake_wall);
+        }
         let mut continuation: Vec<i64> = Vec::new();
         for &(support_ds, support_captured) in sleep_support {
             let raw_delta_ds = support_ds - original_end;
@@ -1632,7 +1703,8 @@ fn normalize_bed_periods(
                 period.captured_unix,
                 pulse_support,
                 unix_s_at,
-            );
+            )
+            .min(wall);
         }
     }
     merge_adjacent(periods)
@@ -2115,6 +2187,7 @@ pub fn build_summary(
     // (ds, sleep_state) straight from the ring: its own asleep/awake call per window.
     let mut ring_sleep_state: Vec<(i64, i64)> = Vec::new();
     let mut pulse_support: Vec<(i64, i64, usize)> = Vec::new();
+    let mut wake_activity: Vec<(i64, i64)> = Vec::new();
     let mut latest_hr: Option<(f64, f64)> = None; // (wall-clock unix, bpm)
     let mut present_recent = std::collections::HashSet::new();
     // "recent" = within 10 days of the newest data, measured in wall-clock so it never
@@ -2181,12 +2254,44 @@ pub fn build_summary(
         }
         if matches!(
             n,
-            "sleep_acm_period"
-                | "sleep_temp_event"
-                | "spo2_r_pi_event"
-                | "sleep_period_information_2"
+            "sleep_acm_period" | "spo2_r_pi_event" | "sleep_period_information_2"
         ) {
             sleep_support.push((*ds, *cu));
+        } else if n == "sleep_temp_event" {
+            // Only warm finger-skin temperatures (>= 31.0 C at packet tail) count as sleep
+            // continuation; cooling / off-finger readings (e.g. 21-30 C after waking) must
+            // not drag a sleep window into the afternoon.
+            let warm = serde_json::from_str::<Value>(jstr)
+                .ok()
+                .and_then(|v| v["temps_c"].as_array().cloned())
+                .and_then(|arr| {
+                    arr.iter()
+                        .rev()
+                        .filter_map(Value::as_f64)
+                        .find(|&t| t > 0.0)
+                        .map(|t| t >= 31.0)
+                })
+                .unwrap_or(true);
+            if warm {
+                sleep_support.push((*ds, *cu));
+            }
+        }
+        if n == "motion_event" {
+            if let Ok(v) = serde_json::from_str::<Value>(jstr) {
+                if v["motion_seconds"].as_f64().unwrap_or(0.0) >= 15.0 {
+                    wake_activity.push((*ds, *cu));
+                }
+            }
+        } else if n == "activity_information" && jstr.contains("\"met\"") {
+            if let Ok(v) = serde_json::from_str::<Value>(jstr) {
+                if let Some(met) = v["met"].as_array() {
+                    for (i, m) in met.iter().enumerate() {
+                        if m.as_f64().unwrap_or(1.0) >= 2.0 {
+                            wake_activity.push((*ds + i as i64 * 600, *cu));
+                        }
+                    }
+                }
+            }
         }
         if n == "sleep_period_information_2" {
             if let Ok(v) = serde_json::from_str::<Value>(jstr) {
@@ -2230,11 +2335,12 @@ pub fn build_summary(
         &ring_sleep_state,
         unix_s_at,
     ));
-    let beds = normalize_bed_periods(
+    let beds = normalize_bed_periods_with_wake(
         raw_beds,
         &sleep_support,
         &pulse_support,
         &ring_sleep_state,
+        &wake_activity,
         unix_s_at,
     );
     // A night whose boot clock is untrustworthy cannot be placed on the calendar.
@@ -4179,5 +4285,183 @@ mod tests {
             late_rem_false_deep, 0,
             "late-night REM HRV surge (epochs 570..620) must not be misclassified as N3 deep sleep"
         );
+    }
+
+    #[test]
+    fn sustained_waking_movement_blocks_post_wake_bedtime_extension() {
+        // Mirrors a real 03:28 -> 11:02 sleep where daytime walking & residual sleep_acm
+        // packets arrive from 11:02 to 13:20: the waking movement wall must stop
+        // normalize_bed_periods from dragging raw_end (11:02) out to 13:20.
+        let start_ds = 3_898_985_i64;
+        let raw_end_ds = 4_171_285_i64; // 11:02 (~7.6 h)
+        let bed = BedPeriod {
+            start_ds,
+            end_ds: raw_end_ds,
+            raw_start_ds: start_ds,
+            raw_end_ds,
+            captured_unix: 1_798_839_869,
+            staged: false,
+        };
+        // Residual sleep_acm_period packets arriving every 10 min for 2h 18m after waking
+        let support: Vec<(i64, i64)> = (1..=14)
+            .map(|k| (raw_end_ds + k * 6_000, bed.captured_unix))
+            .collect();
+        // Sustained waking motion right at 11:02..11:08 (4+ hits inside 10 min)
+        let wake_activity: Vec<(i64, i64)> = [0, 1_200, 2_550, 3_600, 4_800]
+            .into_iter()
+            .map(|off| (raw_end_ds + off, bed.captured_unix))
+            .collect();
+
+        let got = normalize_bed_periods_with_wake(
+            vec![bed],
+            &support,
+            &[],
+            &[],
+            &wake_activity,
+            |ds, _| ds as f64 / 10.0,
+        );
+        assert_eq!(got.len(), 1);
+        assert_eq!(
+            got[0].end_ds, raw_end_ds,
+            "sustained waking movement at 11:02 must block extension to 13:20"
+        );
+    }
+
+    #[test]
+    fn brief_bathroom_trip_with_overlapping_motion_and_met_still_extends_sleep() {
+        // Overlapping motion_event (30 s) and activity_information (60 s) during a brief
+        // 2-minute bathroom trip produce 5 raw timestamps inside 2 distinct minutes and
+        // must NOT trip the 4-active-minute waking wall.
+        let start_ds = 10_000_i64;
+        let raw_end_ds = start_ds + 5 * 36_000;
+        let bed = BedPeriod {
+            start_ds,
+            end_ds: raw_end_ds,
+            raw_start_ds: start_ds,
+            raw_end_ds,
+            captured_unix: 1_798_839_869,
+            staged: false,
+        };
+        let support: Vec<(i64, i64)> = (1..=6)
+            .map(|k| (raw_end_ds + k * 6_000, bed.captured_unix))
+            .collect();
+        // 5 raw hits all falling within 2 distinct minutes (0..120s)
+        let wake_activity: Vec<(i64, i64)> = [0, 300, 310, 600, 900]
+            .into_iter()
+            .map(|off| (raw_end_ds + off, bed.captured_unix))
+            .collect();
+
+        let got = normalize_bed_periods_with_wake(
+            vec![bed],
+            &support,
+            &[],
+            &[],
+            &wake_activity,
+            |ds, _| ds as f64 / 10.0,
+        );
+        assert_eq!(got.len(), 1);
+        assert_eq!(
+            got[0].end_ds,
+            raw_end_ds + 6 * 6_000,
+            "a 2-minute bathroom trip must still allow sleep continuation"
+        );
+    }
+
+    #[test]
+    fn pulse_continuation_also_stops_at_waking_movement_wall() {
+        // Even after >=30 min of quiet explicit extension, daytime HR pulses must not
+        // climb past a waking-movement wall at +40 min.
+        let start_ds = 10_000_i64;
+        let raw_end_ds = start_ds + 6 * 36_000;
+        let bed = BedPeriod {
+            start_ds,
+            end_ds: raw_end_ds,
+            raw_start_ds: start_ds,
+            raw_end_ds,
+            captured_unix: 1_798_839_869,
+            staged: false,
+        };
+        // Quiet sleep signals for 35 min after raw_end
+        let support: Vec<(i64, i64)> = [6_000, 12_000, 18_000, 21_000]
+            .into_iter()
+            .map(|off| (raw_end_ds + off, bed.captured_unix))
+            .collect();
+        // Sustained waking movement starts at +40 min (24_000 ds)
+        let wake_wall_ds = raw_end_ds + 24_000;
+        let wake_activity: Vec<(i64, i64)> = [0, 600, 1_200, 1_800]
+            .into_iter()
+            .map(|off| (wake_wall_ds + off, bed.captured_unix))
+            .collect();
+        // Accepted HR pulses continuing past +40 min to +80 min
+        let pulses: Vec<(i64, i64, usize)> = (1..=16)
+            .map(|k| (raw_end_ds + k * 3_000, bed.captured_unix, 8))
+            .collect();
+
+        let got = normalize_bed_periods_with_wake(
+            vec![bed],
+            &support,
+            &pulses,
+            &[],
+            &wake_activity,
+            |ds, _| ds as f64 / 10.0,
+        );
+        assert_eq!(got.len(), 1);
+        assert!(
+            got[0].end_ds <= wake_wall_ds,
+            "pulse continuation ({}) must not pass wake wall ({wake_wall_ds})",
+            got[0].end_ds
+        );
+    }
+
+    #[test]
+    fn cooling_sleep_temp_events_do_not_extend_bedtime_in_summary() {
+        let dir = std::env::temp_dir().join(format!("oura-cool-temp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("cool.db");
+        let _ = std::fs::remove_file(&db);
+        {
+            let _ = Store::open(&db).unwrap();
+        }
+        let base_unix = 1_798_800_000_i64;
+        let start_ds = 10_000_i64;
+        let raw_end_ds = start_ds + 7 * 36_000;
+        let cap = base_unix + 10 * 3600;
+        let mut bed_body = (start_ds as u32).to_le_bytes().to_vec();
+        bed_body.extend_from_slice(&(raw_end_ds as u32).to_le_bytes());
+
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT INTO events (serial, tag, name, ring_timestamp, body, decoded_json, captured_unix)
+             VALUES ('S1', 66, 'time_sync', 1000, X'00000000', ?1, ?2)",
+            rusqlite::params![format!("{{\"unix_time\":{base_unix}}}"), base_unix],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO events (serial, tag, name, ring_timestamp, body, decoded_json, captured_unix)
+             VALUES ('S1', 118, 'bedtime_period', ?1, ?2, ?3, ?4)",
+            rusqlite::params![
+                raw_end_ds,
+                bed_body,
+                format!("{{\"bedtime_start_ds\":{start_ds},\"bedtime_end_ds\":{raw_end_ds},\"duration_hours\":7.0}}"),
+                cap,
+            ],
+        )
+        .unwrap();
+        // Cooling / off-finger sleep_temp_events 15 min and 30 min after waking
+        for (offset, temps) in [(9_000_i64, "[35.5, 29.8, 24.1]"), (18_000_i64, "[22.4, 21.7]")] {
+            conn.execute(
+                "INSERT INTO events (serial, tag, name, ring_timestamp, body, decoded_json, captured_unix)
+                 VALUES ('S1', 117, 'sleep_temp_event', ?1, X'00', ?2, ?3)",
+                rusqlite::params![raw_end_ds + offset, format!("{{\"temps_c\":{temps}}}"), cap],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let sum = build_summary(&db, 0.0, &NoModelRunner).unwrap();
+        let night = &sum["nights"].as_array().unwrap()[0];
+        assert_eq!(night["end_ds"].as_i64().unwrap(), raw_end_ds);
+        assert_eq!(night["bedtime_adjusted"].as_bool().unwrap(), false);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
