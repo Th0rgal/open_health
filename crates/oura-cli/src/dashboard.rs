@@ -572,6 +572,7 @@ async fn handle(
             | ("POST", "/api/research-marker")
             | ("POST", "/api/bedtime")
             | ("POST", "/api/sync")
+            | ("POST", "/api/sync-stream")
             | ("POST", "/api/live-hr")
             | ("POST", "/api/feature")
             | ("POST", "/api/ring-key")
@@ -587,14 +588,16 @@ async fn handle(
     // A dashboard can own only one BLE operation at a time.
     static BLE_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _ble_guard = if method == "POST"
-        && matches!(path, "/api/sync" | "/api/live-hr" | "/api/feature")
-    {
+        && matches!(
+            path,
+            "/api/sync" | "/api/sync-stream" | "/api/live-hr" | "/api/feature"
+        ) {
         match BLE_GATE.try_lock() {
             Ok(guard) => Some(guard),
             Err(_) => {
                 let busy = json!({"ok": false, "error": "Ring is busy; wait for the current operation to finish.", "message": "Ring is busy; wait for the current operation to finish."});
-                if path == "/api/live-hr" {
-                    // The live client consumes newline-delimited records.
+                if matches!(path, "/api/live-hr" | "/api/sync-stream") {
+                    // The streaming clients consume newline-delimited records.
                     return write_resp(&mut sock, "200 OK", "application/x-ndjson", format!("{busy}\n").as_bytes()).await;
                 }
                 return json_resp(&mut sock, &busy).await;
@@ -886,16 +889,18 @@ async fn handle(
             }
         }
         ("POST", "/api/sync") => {
-            let res =
-                tokio::task::spawn_blocking(move || run_sync(&db, &name, key_file.as_deref()))
-                    .await
-                    .map_err(|e| anyhow!(e))?;
+            let res = tokio::task::spawn_blocking(move || {
+                run_sync(&db, &name, key_file.as_deref(), None)
+            })
+            .await
+            .map_err(|e| anyhow!(e))?;
             let v = match res {
                 Ok(msg) => json!({ "ok": true, "message": msg }),
                 Err(e) => json!({ "ok": false, "message": e.to_string() }),
             };
             json_resp(&mut sock, &v).await
         }
+        ("POST", "/api/sync-stream") => sync_stream(&mut sock, db, name, key_file).await,
         ("POST", "/api/live-hr") => live_hr(&mut sock, &db, &name, key_file.as_deref()).await,
         ("POST", "/api/feature") => {
             let req =
@@ -1011,12 +1016,72 @@ fn drain_pipe<R: std::io::Read + Send + 'static>(pipe: R) -> std::thread::JoinHa
     })
 }
 
-fn run_sync(db: &Path, name: &str, key_file: Option<&Path>) -> Result<String> {
+/// Where `run_sync` reports progress for `/api/sync-stream`, one JSON record each.
+type SyncProgress = tokio::sync::mpsc::UnboundedSender<Value>;
+
+/// Like `drain_pipe` for the sync child's stdout, but also turns each progress line
+/// into a record for the streaming endpoint as it arrives. A closed receiver (the page
+/// went away) is ignored: the sync itself must still run to completion.
+fn drain_sync_stdout<R: std::io::Read + Send + 'static>(
+    pipe: R,
+    progress: Option<SyncProgress>,
+) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        let mut reader = std::io::BufReader::new(pipe);
+        let mut all = String::new();
+        let mut raw = Vec::new();
+        loop {
+            raw.clear();
+            match reader.read_until(b'\n', &mut raw) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            let line = String::from_utf8_lossy(&raw);
+            if let (Some(tx), Some(record)) = (&progress, parse_sync_progress(&line)) {
+                let _ = tx.send(record);
+            }
+            all.push_str(&line);
+        }
+        all
+    })
+}
+
+/// Parse one `oura sync` stdout line into a progress record. `Syncing events for ..`
+/// means the ring is connected and authenticated; each drained batch then reports the
+/// events received and how much is still on the ring, e.g.
+/// `  … 163 events so far, ~12.3 KB left on ring (40 in batch: link 1.2s, db 0.01s)`.
+fn parse_sync_progress(line: &str) -> Option<Value> {
+    let line = line.trim();
+    if line.starts_with("Syncing events for ") {
+        return Some(json!({ "stage": "reading" }));
+    }
+    let (events, rest) = line.strip_prefix("… ")?.split_once(" events so far, ~")?;
+    let (kb_left, _) = rest.split_once(" KB left on ring")?;
+    Some(json!({
+        "stage": "reading",
+        "events": events.parse::<u64>().ok()?,
+        "kb_left": kb_left.parse::<f64>().ok()?,
+    }))
+}
+
+fn run_sync(
+    db: &Path,
+    name: &str,
+    key_file: Option<&Path>,
+    progress: Option<&SyncProgress>,
+) -> Result<String> {
     let exe = std::env::current_exe().context("locating oura binary")?;
     let mut last = String::from("sync failed");
     let mut last_outcome = SyncFailure::Failed;
+    let report = |record: Value| {
+        if let Some(tx) = progress {
+            let _ = tx.send(record);
+        }
+    };
     for attempt in 0..SYNC_MAX_ATTEMPTS {
         let started = std::time::Instant::now();
+        report(json!({ "stage": "connecting", "attempt": attempt + 1, "of": SYNC_MAX_ATTEMPTS }));
         let mut c = Command::new(&exe);
         c.arg("--db")
             .arg(db)
@@ -1036,7 +1101,7 @@ fn run_sync(db: &Path, name: &str, key_file: Option<&Path>) -> Result<String> {
         let mut child = c.spawn().context("running `oura sync`")?;
         let stdout_pipe = child.stdout.take().context("sync child stdout")?;
         let stderr_pipe = child.stderr.take().context("sync child stderr")?;
-        let stdout_handle = drain_pipe(stdout_pipe);
+        let stdout_handle = drain_sync_stdout(stdout_pipe, progress.cloned());
         let stderr_handle = drain_pipe(stderr_pipe);
 
         let mut timed_out = false;
@@ -1100,6 +1165,7 @@ fn run_sync(db: &Path, name: &str, key_file: Option<&Path>) -> Result<String> {
         if !should_retry(outcome, attempt) {
             break;
         }
+        report(json!({ "stage": "retrying", "attempt": attempt + 1, "reason": last }));
         std::thread::sleep(Duration::from_secs(2));
     }
 
@@ -1121,6 +1187,44 @@ fn run_sync(db: &Path, name: &str, key_file: Option<&Path>) -> Result<String> {
         CONSECUTIVE_WEDGED.store(0, Ordering::Relaxed);
     }
     Err(anyhow!("{last}"))
+}
+
+/// Sync the ring like `POST /api/sync`, but stream progress as newline-delimited JSON
+/// while it runs. Lines: `{"stage":"connecting","attempt":1,"of":3}` when an attempt
+/// starts looking for the ring, `{"stage":"reading"}` once it is connected, then
+/// `{"stage":"reading","events":..,"kb_left":..}` per drained batch,
+/// `{"stage":"retrying","attempt":..,"reason":".."}` before another attempt, and last
+/// `{"done":true,"ok":..,"message":".."}` with the same message `/api/sync` returns.
+/// If the page goes away the sync still runs to completion, holding the BLE gate.
+async fn sync_stream(
+    sock: &mut TcpStream,
+    db: PathBuf,
+    name: String,
+    key_file: Option<PathBuf>,
+) -> Result<()> {
+    sock.write_all(
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+    )
+    .await?;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let task =
+        tokio::task::spawn_blocking(move || run_sync(&db, &name, key_file.as_deref(), Some(&tx)));
+    // The channel closes when run_sync returns and drops its sender.
+    let mut listening = true;
+    while let Some(record) = rx.recv().await {
+        if listening && send_line(sock, &record).await.is_err() {
+            listening = false;
+        }
+    }
+    let last = match task.await {
+        Ok(Ok(message)) => json!({ "done": true, "ok": true, "message": message }),
+        Ok(Err(e)) => json!({ "done": true, "ok": false, "message": e.to_string() }),
+        Err(e) => json!({ "done": true, "ok": false, "message": format!("sync task failed: {e}") }),
+    };
+    if listening {
+        let _ = send_line(sock, &last).await;
+    }
+    Ok(())
 }
 
 /// How long one dashboard live heart-rate session streams (the page can stop it early).
@@ -1329,6 +1433,29 @@ fn run_feature(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sync_progress_lines_parse_and_other_output_is_ignored() {
+        assert_eq!(
+            parse_sync_progress("Syncing events for 2H000000000000 from cursor 42 ...\n"),
+            Some(json!({ "stage": "reading" }))
+        );
+        assert_eq!(
+            parse_sync_progress(
+                "  … 163 events so far, ~12.3 KB left on ring (40 in batch: link 1.2s, db 0.01s)\n"
+            ),
+            Some(json!({ "stage": "reading", "events": 163, "kb_left": 12.3 }))
+        );
+        assert_eq!(
+            parse_sync_progress("Done: 163 events received, 160 new rows, next cursor 205."),
+            None
+        );
+        assert_eq!(
+            parse_sync_progress("  … ring rejected saved cursor 7; replaying retained history"),
+            None
+        );
+        assert_eq!(parse_sync_progress(""), None);
+    }
 
     #[test]
     fn fallback_fills_only_null_nights_and_keeps_python_stages() {
